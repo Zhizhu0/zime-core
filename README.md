@@ -1,8 +1,8 @@
-# ZIME-Core (Phase 1)
+# ZIME-Core
 
-无模式混输智能输入法核心引擎（Rust 实现）。长期目标与三层架构详见 [GEMINI.md](GEMINI.md)，阶段开发进度与交接记录见 [PROGRESS.md](PROGRESS.md)。
+无模式混输智能输入法核心引擎（Rust 实现）。无需切换中/英/数/符号/双拼/全拼/简拼模式，在同一按键流中自动融合解码并输出目标文本。
 
-## 当前阶段能力（Phase 1：纯符号引擎 + 词/字双轨 3-gram + 个性化衰减 + 纠错）
+## 核心特性
 
 - **六通道无模式混输**：双拼（Shuangpin）、全拼（Quanpin）、简拼（Jianpin）、数字（Number）、英文（English）、符号（Symbol）。
 - **完全可配置**：
@@ -11,13 +11,15 @@
   - 符号映射：支持字母或非字母键（如 `n -> ，`, `m -> ？`, `; -> [全部符号]`），允许重码并由语言模型在语境中自动消歧。
   - 通道开关与优先级权重：可自由开关任意通道、调节每个通道的计算优先级（如双拼优先、全拼优先、仅保留双拼等）。
 - **词级 + 字级双轨 3-gram 解码器**：基于多通道词图（DAG Lattice）+ 双轨历史状态 K-Best Beam Search，兼顾词级搭配与跨词边界消歧。
+- **上下文感知解码**：支持结合光标前后文与页面热词/文档索引进行动态候选加权与中英数混排消歧。
 - **用户词典与个性化时间衰减 LM**：支持热添加中/英文用户词并持久化到 `data/user_profile.json`，上屏记录按指数半衰期（默认 7 天）随时间衰减。
-- **键盘纠错与模糊音**：基于 QWERTY 2D 错排键距建模，支持双拼/全拼/英文邻键误触、相邻颠倒、连击去重，以及可开关模糊音（`:fuzzy on`）。
+- **键盘纠错、模糊音与多布局支持**：基于空间键距建模，支持 QWERTY / 九键 / 自定义布局、邻键误触、相邻颠倒、连击去重，以及可开关模糊音（`:fuzzy on`）。
+- **扩展词库包与后处理增强**：支持热插拔领域词库包（Dict Pack）、Emoji 候选增强与繁简转换。
 
-## 词库与大规模真实 3-gram 语料集成
+## 词库与语言模型
 
-- **词库（雾凇拼音词频）**：默认集成从本机雾凇拼音（`8105.dict.yaml` + `base.dict.yaml`，`freq >= 100`）提取的 `data/rime_ice_zh.tsv`（约 36.8 万词条，带真实大语料词频）与自定义补充词库 `data/zh_lexicon.tsv`。底层采用 `u16` 音节 ID + 扁平 Arena Trie，同时也原生支持直接挂载 Rime `.dict.yaml` 文件（`--zh-dict`）。
-- **语言模型（真实百万句词级 3-gram）**：运行时零拷贝 `mmap` 加载 `ZIME3G03` 二进制模型（`data/zh_trigram.bin` / `data/zh_char_trigram.bin`，`u32`/`u16` interned ID，标点一等公民 + `<NUM>`/`<ENG>`/`<SYM>` 词类泛化），离线训练与格式升级工具已完全解耦并迁移至 `zime-packs/scripts/ngram_trainer`。
+- **词库**：支持加载雾凇拼音（Rime Ice，基于 `8105.dict.yaml` + `base.dict.yaml` 提取的 `data/rime_ice_zh.tsv`）与内置补充词库 `data/zh_lexicon.tsv`。底层采用 `u16` 音节 ID + 扁平 Arena Trie，并原生支持直接挂载 Rime `.dict.yaml` 文件（`--zh-dict`）。
+- **语言模型（3-gram）**：运行时零拷贝 `mmap` 加载 `ZIME3G03` 二进制模型（`data/zh_trigram.bin` / `data/zh_char_trigram.bin`，`u32`/`u16` interned ID，标点一等公民 + `<NUM>`/`<ENG>`/`<SYM>` 词类泛化）。外部大词库与二进制语言模型包及离线训练工具由独立的 `zime-packs` 仓库维护与分发。
 
 ## 快速运行
 
@@ -25,14 +27,14 @@
 # 1. 运行自动化测试
 cargo test --release
 
-# 2. 离线重新训练或升级 3-gram 二进制模型（已解耦至 zime-packs）
-# 请在 ../zime-packs 仓库中运行：
+# 2. 离线重新训练或升级 3-gram 二进制模型（工具位于 zime-packs 仓库）
+# 在 zime-packs 仓库根目录运行：
 # cargo run --manifest-path scripts/ngram_trainer/Cargo.toml --release --bin train_lm -- --max-mb 350 --min-uni 5 --min-bi 3 --min-tri 3
 
-# 3. 单次命令行解码测试（默认使用雾凇词频 + 真实 3-gram 模型）
+# 3. 单次命令行解码测试
 cargo run --release -- qwer wpwy nihcnnizdzoufmem "nihc;nizdzoufme;" wusspbyb womfquiihogo jbtmtmqivfhcnwomfqugsyrwjba
 
-# 4. 对比旧手工小语料 vs 新百万句真实语料
+# 4. 对比内置基础语料 vs 二进制 3-gram 语言模型
 cargo run --release -- --no-lm-bin niycqunalim womdleyitddmnc "niycufme;"
 cargo run --release -- niycqunalim womdleyitddmnc "niycufme;"
 
