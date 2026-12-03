@@ -174,6 +174,7 @@ impl EmojiMapper {
                         }
                         let seg = SegmentDetail {
                             raw: raw_concat.clone(),
+                            raw_parts: Vec::new(),
                             text: em.clone(),
                             display_text: None,
                             channel: ChannelKind::Symbol,

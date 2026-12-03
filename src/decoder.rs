@@ -33,6 +33,10 @@ impl CandidateKind {
 #[derive(Debug, Clone, Serialize)]
 pub struct SegmentDetail {
     pub raw: String,
+    /// Per-syllable raw input slices within this segment (e.g. `["fu", "shu"]` for `复数`,
+    /// `["wo", "mw"]` for Shuangpin `我没`, `["z", "d"]` for Jianpin `知道`, `["neon"]` for English).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_parts: Vec<String>,
     pub text: String,
     /// Optional display-only surface text differing from committed `text`
     /// (e.g. pronunciation correction hint `"一模（mú）一样"` while committing `"一模一样"`).
@@ -903,8 +907,32 @@ pub fn score_prefix_edge(
         + channel_score
         + switch_score;
 
+    let raw_parts = if !edge.syl_lens.is_empty() {
+        let chars: Vec<char> = raw_label.chars().collect();
+        let total_len: usize = edge.syl_lens.iter().map(|&l| l as usize).sum();
+        if total_len == chars.len() {
+            let mut parts = Vec::with_capacity(edge.syl_lens.len());
+            let mut off = 0usize;
+            for &slen in &edge.syl_lens {
+                let end = off + slen as usize;
+                parts.push(chars[off..end].iter().collect());
+                off = end;
+            }
+            parts
+        } else {
+            vec![raw_label.clone()]
+        }
+    } else if edge.channel == ChannelKind::Jianpin {
+        raw_label.chars().map(|c| c.to_string()).collect()
+    } else if raw_label.is_empty() {
+        Vec::new()
+    } else {
+        vec![raw_label.clone()]
+    };
+
     let seg = SegmentDetail {
         raw: raw_label,
+        raw_parts,
         text: edge.text.clone(),
         display_text: None,
         channel: edge.channel,
@@ -1525,7 +1553,6 @@ fn score_terminal_nodes(
                         .map(|e| e.text.chars().count())
                         .unwrap_or(0);
                     let is_clause_end = last_edge_chars >= 3
-                        || has_left_ctx
                         || matches!(
                             node.last_char,
                             '了' | '吗' | '呢' | '吧' | '啊' | '呀' | '啦' | '嘛' | '哦' | '哈'
@@ -1833,8 +1860,11 @@ fn reconstruct_segments(
             jp_sp_collision,
         );
 
+        let raw_parts = extract_edge_raw_parts(edge, lattice);
+
         segments.push(SegmentDetail {
             raw: raw_slice,
+            raw_parts,
             text: edge.text.clone(),
             display_text: None,
             channel: edge.channel,
@@ -1864,4 +1894,42 @@ fn reconstruct_segments(
     }
 
     segments
+}
+
+fn extract_edge_raw_parts(edge: &LatticeEdge, lattice: &Lattice) -> Vec<String> {
+    if !edge.syl_lens.is_empty() {
+        let mut parts = Vec::with_capacity(edge.syl_lens.len());
+        let mut pos = edge.start;
+        for &slen in &edge.syl_lens {
+            while pos < edge.end && lattice.is_sep[pos] {
+                pos += 1;
+            }
+            let end = (pos + slen as usize).min(edge.end);
+            if pos < end {
+                parts.push(lattice.raw_slice(pos, end));
+            }
+            pos = end;
+        }
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    if edge.channel == ChannelKind::Jianpin {
+        let parts: Vec<String> = (edge.start..edge.end)
+            .filter(|&k| !lattice.is_sep[k])
+            .map(|k| lattice.raw_labels[k].clone())
+            .collect();
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    let clean: String = (edge.start..edge.end)
+        .filter(|&k| !lattice.is_sep[k])
+        .map(|k| lattice.raw_labels[k].as_str())
+        .collect();
+    if clean.is_empty() {
+        Vec::new()
+    } else {
+        vec![clean]
+    }
 }

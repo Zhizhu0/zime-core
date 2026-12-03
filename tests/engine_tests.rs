@@ -2215,6 +2215,7 @@ fn test_frequent_compound_prefix_autocomplete() {
 
     let make_seg = |raw: &str, text: &str, ch: ChannelKind| zime_core::decoder::SegmentDetail {
         raw: raw.to_string(),
+        raw_parts: Vec::new(),
         text: text.to_string(),
         display_text: None,
         channel: ch,
@@ -2736,4 +2737,73 @@ fn test_v010_quanpin_leading_abbr_separator_display_t9_emoji_and_context_demote(
         "T9 9-key `64426` should decode to `你好` in Quanpin mode, got {:?}",
         r_t9
     );
+}
+
+#[test]
+fn test_quanpin_mixed_jianpin_initials_and_auto_segmented_preedit() {
+    let mut engine = load_engine();
+    engine.clear_context();
+    let _ = engine.use_in_memory_profile(false);
+
+    // 1. Auto-inserted syllable separators in Shuangpin + mixed English/Symbol mode
+    let mut sess = CompositionSession::new(7);
+    sess.start_mixed("nihc;nizdzoufme;", &engine).unwrap();
+    assert_eq!(sess.formatted_preedit('\'', Some('`')), "ni'hc;ni'zd'zo'uf'me;");
+
+    sess.start_mixed("nihcnnizdzoufmem", &engine).unwrap();
+    assert_eq!(
+        sess.formatted_preedit('\'', Some('`')),
+        "ni'hc'n'ni'zd'zo'uf'me'm"
+    );
+
+    sess.start_mixed("woxihrrust", &engine).unwrap();
+    assert_eq!(sess.formatted_preedit('\'', Some('`')), "wo'xi'hr'rust");
+
+    // 2. Pure Quanpin+Jianpin mode (Shuangpin disabled):
+    //    - Non-trailing single-initial Jianpin + Quanpin (`wzazd` -> `我咋知道`, `wqule` -> `我去了`)
+    //    - Auto-inserted preedit segmentation (`fushu` -> `fu'shu`, `wzazd` -> `w'za'z'd`, `` xi`an `` -> `xi'an`)
+    //    - Phonotactic safety: `zhao`/`ban`/`fushu` must NOT be corrupted by single-initial splitting
+    engine.config_mut().channels.shuangpin.enabled = false;
+
+    sess.start_mixed("wzazd", &engine).unwrap();
+    assert_eq!(
+        sess.all_candidates()[0].text,
+        "我咋知道",
+        "Expected `我咋知道` #1 for `wzazd` in Quanpin mode, got {:?}",
+        sess.all_candidates().iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert_eq!(sess.formatted_preedit('\'', Some('`')), "w'za'z'd");
+
+    sess.start_mixed("wqule", &engine).unwrap();
+    assert_eq!(
+        sess.all_candidates()[0].text,
+        "我去了",
+        "Expected `我去了` #1 for `wqule` in Quanpin mode"
+    );
+
+    sess.start_mixed("fushu", &engine).unwrap();
+    assert_eq!(sess.formatted_preedit('\'', Some('`')), "fu'shu");
+
+    sess.start_mixed("xi`an", &engine).unwrap();
+    assert_eq!(sess.all_candidates()[0].text, "西安");
+    assert_eq!(sess.formatted_preedit('\'', Some('`')), "xi'an");
+
+    sess.start_mixed("xi`", &engine).unwrap();
+    assert_eq!(sess.formatted_preedit('\'', Some('`')), "xi'");
+
+    // 3. Left-context EOS smoothing for 2-char content words (`fushu` after `我`/`你`):
+    //    `复述` should not be pushed behind rare `负鼠` by unshrunk formal-corpus char EOS!
+    engine.set_left_context("你");
+    let fushu_ctx = engine.decode("fushu", 10);
+    let pos_fushu_verb = fushu_ctx.iter().position(|c| c.text == "复述");
+    let pos_fushu_rat = fushu_ctx.iter().position(|c| c.text == "负鼠");
+    if let (Some(pv), Some(pr)) = (pos_fushu_verb, pos_fushu_rat) {
+        assert!(
+            pv < pr,
+            "Expected `复述` (#{}) ahead of `负鼠` (#{}) with left_context, got {:?}",
+            pv + 1,
+            pr + 1,
+            fushu_ctx.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+        );
+    }
 }

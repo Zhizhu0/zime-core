@@ -84,6 +84,7 @@ pub(super) fn emit_shuangpin_at(
     out: &mut Vec<LatticeEdge>,
 ) {
     let mut syl_path: Vec<u16> = Vec::with_capacity(8);
+    let mut syl_lens: Vec<u8> = Vec::with_capacity(8);
     dfs_shuangpin(
         ctx,
         i,
@@ -93,12 +94,14 @@ pub(super) fn emit_shuangpin_at(
         0,
         0.0,
         &mut syl_path,
+        &mut syl_lens,
         ctx.lexicon.primary_trie(),
         sp_cands,
         out,
     );
     if let Some(overlay) = ctx.lexicon.overlay_trie() {
         syl_path.clear();
+        syl_lens.clear();
         dfs_shuangpin(
             ctx,
             i,
@@ -108,6 +111,7 @@ pub(super) fn emit_shuangpin_at(
             0,
             0.0,
             &mut syl_path,
+            &mut syl_lens,
             overlay,
             sp_cands,
             out,
@@ -118,7 +122,23 @@ pub(super) fn emit_shuangpin_at(
     if let Some(c) = ctx.active_ctx {
         if !c.zh_trie.is_empty() {
             syl_path.clear();
-            dfs_dynamic_shuangpin(ctx, i, i, 0, 2, 0, 0, 0.0, &mut syl_path, &c.zh_trie, sp_cands, false, out);
+            syl_lens.clear();
+            dfs_dynamic_shuangpin(
+                ctx,
+                i,
+                i,
+                0,
+                2,
+                0,
+                0,
+                0.0,
+                &mut syl_path,
+                &mut syl_lens,
+                &c.zh_trie,
+                sp_cands,
+                false,
+                out,
+            );
         }
     }
 
@@ -126,6 +146,7 @@ pub(super) fn emit_shuangpin_at(
     if let Some(packs) = ctx.active_packs {
         if !packs.zh_trie.is_empty() {
             syl_path.clear();
+            syl_lens.clear();
             dfs_dynamic_shuangpin(
                 ctx,
                 i,
@@ -136,6 +157,7 @@ pub(super) fn emit_shuangpin_at(
                 0,
                 0.0,
                 &mut syl_path,
+                &mut syl_lens,
                 &packs.zh_trie,
                 sp_cands,
                 true,
@@ -157,6 +179,7 @@ pub(super) fn emit_quanpin_at(
     out: &mut Vec<LatticeEdge>,
 ) {
     let mut syl_path: Vec<u16> = Vec::with_capacity(8);
+    let mut syl_lens: Vec<u8> = Vec::with_capacity(8);
     dfs_quanpin(
         ctx,
         i,
@@ -167,12 +190,14 @@ pub(super) fn emit_quanpin_at(
         0,
         0.0,
         &mut syl_path,
+        &mut syl_lens,
         ctx.lexicon.primary_trie(),
         qp_cands,
         out,
     );
     if let Some(overlay) = ctx.lexicon.overlay_trie() {
         syl_path.clear();
+        syl_lens.clear();
         dfs_quanpin(
             ctx,
             i,
@@ -183,6 +208,7 @@ pub(super) fn emit_quanpin_at(
             0,
             0.0,
             &mut syl_path,
+            &mut syl_lens,
             overlay,
             qp_cands,
             out,
@@ -193,7 +219,23 @@ pub(super) fn emit_quanpin_at(
     if let Some(c) = ctx.active_ctx {
         if !c.zh_trie.is_empty() {
             syl_path.clear();
-            dfs_dynamic_quanpin(ctx, i, i, 0, 2, 0, 0, 0.0, &mut syl_path, &c.zh_trie, qp_cands, false, out);
+            syl_lens.clear();
+            dfs_dynamic_quanpin(
+                ctx,
+                i,
+                i,
+                0,
+                2,
+                0,
+                0,
+                0.0,
+                &mut syl_path,
+                &mut syl_lens,
+                &c.zh_trie,
+                qp_cands,
+                false,
+                out,
+            );
         }
     }
 
@@ -201,6 +243,7 @@ pub(super) fn emit_quanpin_at(
     if let Some(packs) = ctx.active_packs {
         if !packs.zh_trie.is_empty() {
             syl_path.clear();
+            syl_lens.clear();
             dfs_dynamic_quanpin(
                 ctx,
                 i,
@@ -211,6 +254,7 @@ pub(super) fn emit_quanpin_at(
                 0,
                 0.0,
                 &mut syl_path,
+                &mut syl_lens,
                 &packs.zh_trie,
                 qp_cands,
                 true,
@@ -254,6 +298,57 @@ pub(super) fn emit_trailing_single_initial(
         limit,
         penalty,
         is_standalone,
+        out,
+    );
+}
+
+/// Emit 1-key Chinese initial candidates at a non-trailing position (`i + 1 < n`) in pure
+/// Quanpin+Jianpin mode (Shuangpin disabled) when `lower_chars[i]` cannot combine phonotactically
+/// with the following key into a Quanpin syllable (e.g. `wzazd` -> `w` + `za` + `zd` = `我咋知道`,
+/// `wqule` -> `w` + `qu` + `le` = `我去了`, `nshuo` -> `n` + `shuo` = `你说`).
+pub(super) fn emit_non_trailing_single_initial(
+    ctx: &LatticeBuildCtx<'_>,
+    i: usize,
+    out: &mut Vec<LatticeEdge>,
+) {
+    let n = ctx.lower_chars.len();
+    if i + 1 >= n || ctx.is_sep[i] {
+        return;
+    }
+    let ch = ctx.lower_chars[i];
+    if !ch.is_ascii_lowercase()
+        || matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'v')
+        || quanpin_initial_syllable_ids(ch).is_empty()
+    {
+        return;
+    }
+    // If the next token is not a separator and can combine with `ch` into a standard Quanpin
+    // syllable (consonant + vowel, or `zh`/`ch`/`sh` + vowel), do not split `ch` off as a 1-key initial.
+    if !ctx.is_sep[i + 1] {
+        let next = ctx.lower_chars[i + 1];
+        if matches!(next, 'a' | 'e' | 'i' | 'o' | 'u' | 'v') {
+            return;
+        }
+        if matches!(ch, 'z' | 'c' | 's')
+            && next == 'h'
+            && i + 2 < n
+            && !ctx.is_sep[i + 2]
+            && matches!(ctx.lower_chars[i + 2], 'a' | 'e' | 'i' | 'o' | 'u' | 'v')
+        {
+            return;
+        }
+    }
+    emit_single_initial_edges(
+        i,
+        &ctx.resolved[i],
+        ctx.sp_decoder,
+        ctx.lexicon,
+        ctx.config,
+        ctx.lm,
+        ctx.char_lm,
+        6,
+        -2.2,
+        false,
         out,
     );
 }
@@ -324,6 +419,7 @@ pub fn collect_start_single_char_edges(
                             lm_token_id: tid,
                             char_lm_ids: cids,
                             syl_ids: vec![syl_id],
+                            syl_lens: Vec::new(),
                             channel: ChannelKind::Shuangpin,
                             lex_log_prob: entry.log_prob,
                             reading_log_prob: rlp,
@@ -366,6 +462,7 @@ pub fn collect_start_single_char_edges(
                             lm_token_id: tid,
                             char_lm_ids: cids,
                             syl_ids: vec![syl_id],
+                            syl_lens: Vec::new(),
                             channel: ChannelKind::Quanpin,
                             lex_log_prob: entry.log_prob,
                             reading_log_prob: rlp,
@@ -416,6 +513,7 @@ pub fn collect_start_single_char_edges(
                     lm_token_id: lm.class_num_id(),
                     char_lm_ids: cids.clone(),
                     syl_ids: Vec::new(),
+                    syl_lens: Vec::new(),
                     channel: ChannelKind::Number,
                     lex_log_prob: -0.25,
                     reading_log_prob: 0.0,
@@ -549,6 +647,7 @@ fn emit_single_initial_edges(
             lm_token_id: tid,
             char_lm_ids: cids,
             syl_ids: vec![syl_id],
+            syl_lens: Vec::new(),
             channel,
             lex_log_prob: lex_lp,
             reading_log_prob: rlp,
@@ -571,6 +670,7 @@ fn emit_trie_node_words(
     typos_used: usize,
     typo_score: f64,
     syl_path: &[u16],
+    syl_lens: &[u8],
     channel: ChannelKind,
     cap: usize,
     out: &mut Vec<LatticeEdge>,
@@ -596,6 +696,11 @@ fn emit_trie_node_words(
             lm_token_id: tid,
             char_lm_ids: cids,
             syl_ids: syl_path.to_vec(),
+            syl_lens: if depth >= 2 {
+                syl_lens.to_vec()
+            } else {
+                Vec::new()
+            },
             channel,
             lex_log_prob: entry.log_prob,
             reading_log_prob: rlp,
@@ -671,6 +776,7 @@ fn dfs_shuangpin(
     typos_used: usize,
     typo_score: f64,
     syl_path: &mut Vec<u16>,
+    syl_lens: &mut Vec<u8>,
     trie: TrieView<'_>,
     sp_cands: &[Vec<(u16, usize, f64, bool)>],
     out: &mut Vec<LatticeEdge>,
@@ -702,6 +808,7 @@ fn dfs_shuangpin(
             typos_used,
             typo_score,
             syl_path,
+            syl_lens,
             ChannelKind::Shuangpin,
             cap,
             out,
@@ -750,6 +857,7 @@ fn dfs_shuangpin(
                         continue;
                     }
                     syl_path.push(syl_id);
+                    syl_lens.push(1);
                     for wi in 0..cwcnt.min(4) {
                         let entry = trie.word_at(child_idx, wi);
                         let tid = ctx.lm.get_id(entry.word);
@@ -762,6 +870,7 @@ fn dfs_shuangpin(
                             lm_token_id: tid,
                             char_lm_ids: cids,
                             syl_ids: syl_path.clone(),
+                            syl_lens: syl_lens.clone(),
                             channel: ChannelKind::Shuangpin,
                             lex_log_prob: entry.log_prob,
                             reading_log_prob: 0.0,
@@ -796,6 +905,7 @@ fn dfs_shuangpin(
                                     lm_token_id: tid,
                                     char_lm_ids: cids,
                                     syl_ids: syl_path.clone(),
+                                    syl_lens: syl_lens.clone(),
                                     channel: ChannelKind::Shuangpin,
                                     lex_log_prob: entry.log_prob,
                                     reading_log_prob: 0.0,
@@ -805,6 +915,7 @@ fn dfs_shuangpin(
                             }
                         }
                     }
+                    syl_lens.pop();
                     syl_path.pop();
                 }
             }
@@ -826,6 +937,7 @@ fn dfs_shuangpin(
             for &s1 in ctx.sp_decoder.initial_key_syllable_ids(ch1) {
                 if let Some(c1) = trie.child_of(node_idx, s1) {
                     syl_path.push(s1);
+                    syl_lens.push(1);
                     for &s2 in ctx.sp_decoder.initial_key_syllable_ids(ch2) {
                         if let Some(c2) = trie.child_of(c1, s2) {
                             let cwcnt = trie.word_count(c2);
@@ -833,6 +945,7 @@ fn dfs_shuangpin(
                                 continue;
                             }
                             syl_path.push(s2);
+                            syl_lens.push(1);
                             for wi in 0..cwcnt.min(4) {
                                 let entry = trie.word_at(c2, wi);
                                 let tid = ctx.lm.get_id(entry.word);
@@ -845,6 +958,7 @@ fn dfs_shuangpin(
                                     lm_token_id: tid,
                                     char_lm_ids: cids,
                                     syl_ids: syl_path.clone(),
+                                    syl_lens: syl_lens.clone(),
                                     channel: ChannelKind::Shuangpin,
                                     lex_log_prob: entry.log_prob,
                                     reading_log_prob: 0.0,
@@ -852,9 +966,11 @@ fn dfs_shuangpin(
                                     is_typo: false,
                                 });
                             }
+                            syl_lens.pop();
                             syl_path.pop();
                         }
                     }
+                    syl_lens.pop();
                     syl_path.pop();
                 }
             }
@@ -884,6 +1000,7 @@ fn dfs_shuangpin(
         }
         if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
             syl_path.push(syl_id);
+            syl_lens.push(syl_len as u8);
             dfs_shuangpin(
                 ctx,
                 start,
@@ -893,10 +1010,12 @@ fn dfs_shuangpin(
                 next_typos,
                 next_score,
                 syl_path,
+                syl_lens,
                 trie,
                 sp_cands,
                 out,
             );
+            syl_lens.pop();
             syl_path.pop();
         }
     }
@@ -944,6 +1063,7 @@ fn dfs_dynamic_shuangpin(
     typos_used: usize,
     typo_score: f64,
     syl_path: &mut Vec<u16>,
+    syl_lens: &mut Vec<u8>,
     trie: &SyllableTrie,
     sp_cands: &[Vec<(u16, usize, f64, bool)>],
     is_dict_pack: bool,
@@ -969,6 +1089,11 @@ fn dfs_dynamic_shuangpin(
                 lm_token_id: tid,
                 char_lm_ids: cids,
                 syl_ids: syl_path.clone(),
+                syl_lens: if depth >= 2 {
+                    syl_lens.clone()
+                } else {
+                    Vec::new()
+                },
                 channel: ChannelKind::Shuangpin,
                 lex_log_prob: lex_lp,
                 reading_log_prob: 0.0,
@@ -1006,6 +1131,7 @@ fn dfs_dynamic_shuangpin(
                         continue;
                     }
                     syl_path.push(syl_id);
+                    syl_lens.push(1);
                     for entry in child.words.iter().take(4) {
                         let lm_key = context_zh_lm_key(&entry.word);
                         let tid = ctx.lm.get_id(&lm_key);
@@ -1023,6 +1149,7 @@ fn dfs_dynamic_shuangpin(
                             lm_token_id: tid,
                             char_lm_ids: cids,
                             syl_ids: syl_path.clone(),
+                            syl_lens: syl_lens.clone(),
                             channel: ChannelKind::Shuangpin,
                             lex_log_prob: lex_lp,
                             reading_log_prob: 0.0,
@@ -1030,6 +1157,7 @@ fn dfs_dynamic_shuangpin(
                             is_typo: false,
                         });
                     }
+                    syl_lens.pop();
                     syl_path.pop();
                 }
             }
@@ -1060,6 +1188,7 @@ fn dfs_dynamic_shuangpin(
         }
         if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
             syl_path.push(syl_id);
+            syl_lens.push(syl_len as u8);
             dfs_dynamic_shuangpin(
                 ctx,
                 start,
@@ -1070,11 +1199,13 @@ fn dfs_dynamic_shuangpin(
                 next_typos,
                 next_score,
                 syl_path,
+                syl_lens,
                 trie,
                 sp_cands,
                 is_dict_pack,
                 out,
             );
+            syl_lens.pop();
             syl_path.pop();
         }
     }
@@ -1092,6 +1223,7 @@ fn dfs_dynamic_quanpin(
     typos_used: usize,
     typo_score: f64,
     syl_path: &mut Vec<u16>,
+    syl_lens: &mut Vec<u8>,
     trie: &SyllableTrie,
     qp_cands: &[Vec<(u16, usize, f64, bool)>],
     is_dict_pack: bool,
@@ -1116,6 +1248,11 @@ fn dfs_dynamic_quanpin(
                 lm_token_id: tid,
                 char_lm_ids: cids,
                 syl_ids: syl_path.clone(),
+                syl_lens: if depth >= 2 {
+                    syl_lens.clone()
+                } else {
+                    Vec::new()
+                },
                 channel: ChannelKind::Quanpin,
                 lex_log_prob: lex_lp,
                 reading_log_prob: 0.0,
@@ -1156,6 +1293,7 @@ fn dfs_dynamic_quanpin(
                         continue;
                     }
                     syl_path.push(syl_id);
+                    syl_lens.push(1);
                     for entry in child.words.iter().take(4) {
                         let lm_key = context_zh_lm_key(&entry.word);
                         let tid = ctx.lm.get_id(&lm_key);
@@ -1173,6 +1311,7 @@ fn dfs_dynamic_quanpin(
                             lm_token_id: tid,
                             char_lm_ids: cids,
                             syl_ids: syl_path.clone(),
+                            syl_lens: syl_lens.clone(),
                             channel: ChannelKind::Quanpin,
                             lex_log_prob: lex_lp,
                             reading_log_prob: 0.0,
@@ -1180,6 +1319,7 @@ fn dfs_dynamic_quanpin(
                             is_typo: false,
                         });
                     }
+                    syl_lens.pop();
                     syl_path.pop();
                 }
             }
@@ -1202,6 +1342,7 @@ fn dfs_dynamic_quanpin(
         }
         if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
             syl_path.push(syl_id);
+            syl_lens.push(syl_len as u8);
             dfs_dynamic_quanpin(
                 ctx,
                 start,
@@ -1212,11 +1353,13 @@ fn dfs_dynamic_quanpin(
                 next_typos,
                 next_score,
                 syl_path,
+                syl_lens,
                 trie,
                 qp_cands,
                 is_dict_pack,
                 out,
             );
+            syl_lens.pop();
             syl_path.pop();
         }
     }
@@ -1398,6 +1541,7 @@ fn match_exact_shuangpin_slice(
                 lm_token_id: tid,
                 char_lm_ids: cids,
                 syl_ids: Vec::new(),
+                syl_lens: Vec::new(),
                 channel: ChannelKind::Shuangpin,
                 lex_log_prob: entry.log_prob,
                 reading_log_prob: 0.0,
@@ -1438,6 +1582,7 @@ fn dfs_quanpin(
     abbr_used: usize,
     typo_score: f64,
     syl_path: &mut Vec<u16>,
+    syl_lens: &mut Vec<u8>,
     trie: TrieView<'_>,
     qp_cands: &[Vec<(u16, usize, f64, bool)>],
     out: &mut Vec<LatticeEdge>,
@@ -1464,6 +1609,7 @@ fn dfs_quanpin(
             typos_used,
             typo_score,
             syl_path,
+            syl_lens,
             ChannelKind::Quanpin,
             cap,
             out,
@@ -1501,6 +1647,7 @@ fn dfs_quanpin(
         }
         if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
             syl_path.push(syl_id);
+            syl_lens.push(syl_len as u8);
             dfs_quanpin(
                 ctx,
                 start,
@@ -1511,10 +1658,12 @@ fn dfs_quanpin(
                 abbr_used,
                 next_score,
                 syl_path,
+                syl_lens,
                 trie,
                 qp_cands,
                 out,
             );
+            syl_lens.pop();
             syl_path.pop();
         }
     }
@@ -1545,6 +1694,7 @@ fn dfs_quanpin(
                 for &syl_id in quanpin_initial_syllable_ids(ch) {
                     if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
                         syl_path.push(syl_id);
+                        syl_lens.push(1);
                         dfs_quanpin(
                             ctx,
                             start,
@@ -1555,10 +1705,12 @@ fn dfs_quanpin(
                             abbr_used + 1,
                             next_score,
                             syl_path,
+                            syl_lens,
                             trie,
                             qp_cands,
                             out,
                         );
+                        syl_lens.pop();
                         syl_path.pop();
                     }
                 }
@@ -1727,6 +1879,7 @@ fn match_exact_quanpin_slice(
                     lm_token_id: tid,
                     char_lm_ids: cids,
                     syl_ids: Vec::new(),
+                    syl_lens: Vec::new(),
                     channel: ChannelKind::Quanpin,
                     lex_log_prob: entry.log_prob,
                     reading_log_prob: 0.0,

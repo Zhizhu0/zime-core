@@ -1608,6 +1608,7 @@ impl ZimeEngine {
             .record_code_pref(&lower, &lower, 2.0, now_ts);
         let seg = SegmentDetail {
             raw: lower,
+            raw_parts: Vec::new(),
             text: trimmed.to_string(),
             display_text: None,
             channel: ChannelKind::English,

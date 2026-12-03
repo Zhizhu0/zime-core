@@ -22,6 +22,9 @@ pub struct LatticeEdge {
     pub lm_token_id: u32,
     pub char_lm_ids: Vec<u32>,
     pub syl_ids: Vec<u16>,
+    /// Per-syllable raw token lengths for multi-syllable Shuangpin/Quanpin edges (empty for 1-syllable
+    /// or non-pinyin edges to avoid unnecessary heap allocations).
+    pub syl_lens: Vec<u8>,
     pub channel: ChannelKind,
     pub lex_log_prob: f64,
     /// Conditional pronunciation log-prior `ln(freq(char, syl) / max_syl_freq(char))` (`<= 0.0`)
@@ -329,6 +332,7 @@ pub fn build_lattice_from_tokens_at(
                 lm_token_id: 0,
                 char_lm_ids: Vec::new(),
                 syl_ids: Vec::new(),
+                syl_lens: Vec::new(),
                 channel: ChannelKind::Raw,
                 lex_log_prob: 0.0,
                 reading_log_prob: 0.0,
@@ -375,9 +379,15 @@ pub fn build_lattice_from_tokens_at(
             other_channels::emit_symbol_at(&ctx, i, max_sym_key_len, &mut local_edges);
         }
 
-        // 6.5. Single-letter 1-key Chinese initial candidates at trailing position
+        // 6.5. Single-letter 1-key Chinese initial candidates:
+        //      - At trailing position (`i == n - 1`) in all Pinyin modes.
+        //      - At non-trailing positions (`i + 1 < n`) in pure Quanpin+Jianpin mode when the
+        //        following key cannot combine with `lower_chars[i]` into a Quanpin syllable
+        //        (e.g. `wzazd` -> `w` + `za` + `zd` = `我咋知道`, `wqule` -> `我去了`).
         if i == n - 1 {
             pinyin_channels::emit_trailing_single_initial(&ctx, i, &mut local_edges);
+        } else if !is_sp_active && config.channels.is_enabled(ChannelKind::Jianpin) {
+            pinyin_channels::emit_non_trailing_single_initial(&ctx, i, &mut local_edges);
         }
 
         // 7. Raw fallback

@@ -103,8 +103,8 @@ impl CompositionSession {
         &self.committed_segments
     }
 
-    pub fn remaining_raw(&self) -> String {
-        self.tokens[self.cursor..]
+    fn tokens_to_raw(tokens: &[InputToken]) -> String {
+        tokens
             .iter()
             .map(|t| match t {
                 InputToken::PhysicalKey { key, .. } => key.to_string(),
@@ -115,6 +115,83 @@ impl CompositionSession {
                     .unwrap_or_else(|| "?".to_string()),
             })
             .collect()
+    }
+
+    pub fn remaining_raw(&self) -> String {
+        Self::tokens_to_raw(&self.tokens[self.cursor..])
+    }
+
+    /// Format the remaining uncommitted input string by automatically inserting `sep` (e.g. `'\''`)
+    /// according to the syllable/segment boundaries of the first overall candidate (`all_candidates()[0]`).
+    pub fn formatted_preedit(&self, sep: char, manual_sep: Option<char>) -> String {
+        let remaining = &self.tokens[self.cursor..];
+        if remaining.is_empty() {
+            return String::new();
+        }
+        let Some(first) = self.candidates.first() else {
+            return Self::tokens_to_raw(remaining);
+        };
+        if first.segments.is_empty() {
+            return Self::tokens_to_raw(remaining);
+        }
+
+        let is_punct_str = |s: &str| {
+            !s.is_empty() && s.chars().all(|c| !c.is_ascii_alphanumeric())
+        };
+
+        let mut out = String::new();
+        let mut prev_was_punct = false;
+        for seg in &first.segments {
+            let curr_is_punct = seg.channel == crate::config::ChannelKind::Symbol
+                && is_punct_str(&seg.raw);
+            let parts: Vec<&str> = if !seg.raw_parts.is_empty() {
+                seg.raw_parts.iter().map(|s| s.as_str()).collect()
+            } else if !seg.raw.is_empty() {
+                vec![seg.raw.as_str()]
+            } else {
+                Vec::new()
+            };
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() && !prev_was_punct && !curr_is_punct {
+                    out.push(sep);
+                }
+                out.push_str(part);
+                prev_was_punct = curr_is_punct;
+            }
+        }
+
+        let consumed = first.consumed_len.min(remaining.len());
+        if consumed < remaining.len() {
+            let tail = Self::tokens_to_raw(&remaining[consumed..]);
+            if !tail.is_empty() {
+                let tail_starts_punct = tail
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_ascii_alphanumeric())
+                    .unwrap_or(false);
+                if !out.is_empty() && !prev_was_punct && !tail_starts_punct {
+                    out.push(sep);
+                }
+                out.push_str(&tail);
+            }
+        } else if let Some(msep) = manual_sep {
+            let ends_with_manual_sep = matches!(
+                remaining.last(),
+                Some(InputToken::PhysicalKey { key, .. }) if *key == msep
+            );
+            if ends_with_manual_sep && !out.is_empty() && !out.ends_with(sep) {
+                out.push(sep);
+            }
+        }
+
+        if out.is_empty() {
+            Self::tokens_to_raw(remaining)
+        } else {
+            out
+        }
     }
 
     pub fn all_candidates(&self) -> &[Candidate] {
