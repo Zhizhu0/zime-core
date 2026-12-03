@@ -1,0 +1,349 @@
+use crate::decoder::{Candidate, DecoderHistory, SegmentDetail};
+use crate::engine::{ContextHint, ZimeEngine};
+use crate::input::InputToken;
+
+/// Outcome of selecting a candidate during an incremental IME composition session.
+#[derive(Debug, Clone)]
+pub enum SelectOutcome {
+    /// Selected a prefix candidate (single character or word). More input tokens remain,
+    /// and the session has automatically re-decoded the remaining tail conditioned on the
+    /// committed prefix as 3-gram left context.
+    Partial {
+        selected_text: String,
+        committed_so_far: String,
+        remaining_tokens: usize,
+    },
+    /// Selected candidate consumed the rest of the buffer. The full assembled sequence has
+    /// been recorded into the engine's personalized time-decaying LM.
+    Finished {
+        final_text: String,
+        segments: Vec<SegmentDetail>,
+    },
+    /// Candidate index was out of range.
+    InvalidIndex,
+}
+
+/// Stateful incremental IME composition session supporting:
+/// - Full-sentence + prefix-word + exhaustive single-character candidate listing
+/// - Partial selection / single-char commit with automatic left-context carry-over
+/// - Candidate pagination (for rare single-char homophones)
+/// - Pure single-character filter mode toggle
+/// - Undo (Backspace reverts the last partial selection before deleting raw keys)
+#[derive(Debug, Clone)]
+pub struct CompositionSession {
+    tokens: Vec<InputToken>,
+    cursor: usize,
+    committed_segments: Vec<SegmentDetail>,
+    undo_stack: Vec<(usize, usize)>,
+    candidates: Vec<Candidate>,
+    page: usize,
+    page_size: usize,
+    single_char_only: bool,
+    context: ContextHint,
+}
+
+impl Default for CompositionSession {
+    fn default() -> Self {
+        Self::new(9)
+    }
+}
+
+impl CompositionSession {
+    pub fn new(page_size: usize) -> Self {
+        Self {
+            tokens: Vec::new(),
+            cursor: 0,
+            committed_segments: Vec::new(),
+            undo_stack: Vec::new(),
+            candidates: Vec::new(),
+            page: 0,
+            page_size: page_size.max(1),
+            single_char_only: false,
+            context: ContextHint::default(),
+        }
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize) {
+        self.page_size = page_size.max(1);
+        self.clamp_page();
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub fn set_context(&mut self, context: ContextHint) {
+        self.context = context;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.cursor < self.tokens.len()
+    }
+
+    pub fn single_char_only(&self) -> bool {
+        self.single_char_only
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn remaining_len(&self) -> usize {
+        self.tokens.len().saturating_sub(self.cursor)
+    }
+
+    pub fn committed_text(&self) -> String {
+        self.committed_segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect()
+    }
+
+    pub fn committed_segments(&self) -> &[SegmentDetail] {
+        &self.committed_segments
+    }
+
+    pub fn remaining_raw(&self) -> String {
+        self.tokens[self.cursor..]
+            .iter()
+            .map(|t| match t {
+                InputToken::PhysicalKey { key, .. } => key.to_string(),
+                InputToken::TouchPoint { x, y, .. } => format!("@({:.2},{:.2})", x, y),
+                InputToken::SoftKeys { candidates, .. } => candidates
+                    .first()
+                    .map(|(k, _)| format!("~{}", k))
+                    .unwrap_or_else(|| "?".to_string()),
+            })
+            .collect()
+    }
+
+    pub fn all_candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    pub fn total_pages(&self) -> usize {
+        if self.candidates.is_empty() {
+            0
+        } else {
+            self.candidates.len().div_ceil(self.page_size)
+        }
+    }
+
+    /// Return candidates on the current page along with their 1-based page slot (1..=page_size).
+    pub fn current_page_candidates(&self) -> &[Candidate] {
+        if self.candidates.is_empty() {
+            return &[];
+        }
+        let start = self.page * self.page_size;
+        if start >= self.candidates.len() {
+            return &[];
+        }
+        let end = (start + self.page_size).min(self.candidates.len());
+        &self.candidates[start..end]
+    }
+
+    pub fn clear(&mut self) {
+        self.tokens.clear();
+        self.cursor = 0;
+        self.committed_segments.clear();
+        self.undo_stack.clear();
+        self.candidates.clear();
+        self.page = 0;
+        self.single_char_only = false;
+    }
+
+    /// Start a brand new composition from a plain or `@(x,y)` mixed string.
+    pub fn start_mixed(
+        &mut self,
+        input: &str,
+        engine: &ZimeEngine,
+    ) -> Result<&[Candidate], String> {
+        let tokens = if input.contains("@(") {
+            InputToken::parse_mixed(input)?
+        } else {
+            InputToken::from_text(input)
+        };
+        self.start_tokens(tokens, engine);
+        Ok(&self.candidates)
+    }
+
+    /// Start a brand new composition from a token slice.
+    pub fn start_tokens(&mut self, tokens: Vec<InputToken>, engine: &ZimeEngine) {
+        self.tokens = tokens;
+        self.cursor = 0;
+        self.committed_segments.clear();
+        self.undo_stack.clear();
+        self.page = 0;
+        self.single_char_only = false;
+        self.refresh(engine);
+    }
+
+    /// Append additional tokens to the active composition and re-decode.
+    pub fn append_tokens(&mut self, more: &[InputToken], engine: &ZimeEngine) {
+        self.tokens.extend_from_slice(more);
+        self.page = 0;
+        self.refresh(engine);
+    }
+
+    /// Toggle pure single-character candidate view and refresh.
+    pub fn toggle_single_char_only(&mut self, engine: &ZimeEngine) -> bool {
+        self.single_char_only = !self.single_char_only;
+        self.page = 0;
+        self.refresh(engine);
+        self.single_char_only
+    }
+
+    pub fn set_single_char_only(&mut self, on: bool, engine: &ZimeEngine) {
+        self.single_char_only = on;
+        self.page = 0;
+        self.refresh(engine);
+    }
+
+    pub fn next_page(&mut self) -> bool {
+        let total = self.total_pages();
+        if total > 0 && self.page + 1 < total {
+            self.page += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn prev_page(&mut self) -> bool {
+        if self.page > 0 {
+            self.page -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Backspace / Undo:
+    /// - If the user has partially committed segments, undo the last partial selection.
+    /// - Otherwise pop the last raw input token.
+    pub fn backspace(&mut self, engine: &ZimeEngine) -> bool {
+        if let Some((prev_cursor, prev_seg_len)) = self.undo_stack.pop() {
+            self.cursor = prev_cursor;
+            self.committed_segments.truncate(prev_seg_len);
+            self.page = 0;
+            self.refresh(engine);
+            true
+        } else if !self.tokens.is_empty() {
+            self.tokens.pop();
+            self.page = 0;
+            self.refresh(engine);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Select candidate by 1-based slot on the CURRENT page (e.g. pressing keys `1`..`9`).
+    pub fn select_on_page(&mut self, slot_1based: usize, engine: &mut ZimeEngine) -> SelectOutcome {
+        if slot_1based == 0 || slot_1based > self.page_size {
+            return SelectOutcome::InvalidIndex;
+        }
+        let global_idx = self.page * self.page_size + (slot_1based - 1);
+        self.select_global(global_idx, engine)
+    }
+
+    /// Select candidate by 0-based index in `all_candidates()`.
+    pub fn select_global(&mut self, global_idx: usize, engine: &mut ZimeEngine) -> SelectOutcome {
+        let cand = match self.candidates.get(global_idx) {
+            Some(c) => c.clone(),
+            None => return SelectOutcome::InvalidIndex,
+        };
+        if cand.consumed_len == 0 {
+            return SelectOutcome::InvalidIndex;
+        }
+
+        self.undo_stack
+            .push((self.cursor, self.committed_segments.len()));
+        self.committed_segments.extend(cand.segments.iter().cloned());
+        self.cursor = (self.cursor + cand.consumed_len).min(self.tokens.len());
+        self.page = 0;
+
+        if self.cursor >= self.tokens.len() {
+            let final_segments = self.committed_segments.clone();
+            let final_text: String = final_segments.iter().map(|s| s.text.as_str()).collect();
+            let from_partial = self.undo_stack.len() >= 2;
+            let left_opt = if !self.context.left_context.is_empty() {
+                Some(self.context.left_context.as_str())
+            } else {
+                None
+            };
+            engine.commit_segments_with_left_context(&final_segments, left_opt, from_partial);
+            self.clear();
+            SelectOutcome::Finished {
+                final_text,
+                segments: final_segments,
+            }
+        } else {
+            self.refresh(engine);
+            SelectOutcome::Partial {
+                selected_text: cand.text,
+                committed_so_far: self.committed_text(),
+                remaining_tokens: self.remaining_len(),
+            }
+        }
+    }
+
+    /// Re-decode the remaining uncommitted slice conditioned on committed prefix (or `context.left_context`).
+    pub fn refresh(&mut self, engine: &ZimeEngine) {
+        if self.cursor >= self.tokens.len() {
+            self.candidates.clear();
+            self.page = 0;
+            return;
+        }
+
+        let eff_left = if !self.context.left_context.is_empty() {
+            self.context.left_context.as_str()
+        } else {
+            engine.left_context()
+        };
+        let base_history = engine.build_left_history(eff_left);
+        let history = if !self.committed_segments.is_empty() {
+            DecoderHistory::from_segments_with_base(&self.committed_segments, Some(&base_history))
+        } else {
+            base_history
+        };
+
+        let remaining = &self.tokens[self.cursor..];
+        if self.single_char_only {
+            self.candidates = engine.decode_single_chars_with_history(
+                remaining,
+                &self.context,
+                &history,
+                256,
+            );
+        } else {
+            let full_limit = match remaining.len() {
+                0..=2 => 24,
+                3..=5 => 12,
+                6..=8 => 6,
+                _ => 4,
+            };
+            self.candidates = engine.decode_ime_candidates_with_history(
+                remaining,
+                &self.context,
+                &history,
+                full_limit,
+                256,
+            );
+        }
+        self.clamp_page();
+    }
+
+    fn clamp_page(&mut self) {
+        let total = self.total_pages();
+        if total == 0 {
+            self.page = 0;
+        } else if self.page >= total {
+            self.page = total - 1;
+        }
+    }
+}

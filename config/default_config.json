@@ -1,0 +1,140 @@
+{
+  "shuangpin_scheme": "xiaohe",
+  "custom_shuangpin": null,
+  "zh_dicts": [
+    "data/rime_ice_zh.tsv",
+    "data/zh_lexicon.tsv"
+  ],
+  "en_dicts": [
+    "data/en_lexicon.tsv"
+  ],
+  "lm_bin": "data/zh_trigram.bin",
+  "char_lm_bin": "data/zh_char_trigram.bin",
+  "corpus_path": "data/corpus.txt",
+  "jianpin_min_freq": 3000,
+  "channels": {
+    "shuangpin": {
+      "enabled": true,
+      "weight": 3.4,
+      "edge_bias": 0.0
+    },
+    "quanpin": {
+      "enabled": true,
+      "weight": 2.2,
+      "edge_bias": 0.0
+    },
+    "jianpin": {
+      "enabled": true,
+      "weight": 1.2,
+      "edge_bias": -1.0
+    },
+    "number": {
+      "enabled": true,
+      "weight": 1.4,
+      "edge_bias": -3.2
+    },
+    "english": {
+      "enabled": true,
+      "weight": 1.5,
+      "edge_bias": -1.2
+    },
+    "symbol": {
+      "enabled": true,
+      "weight": 1.2,
+      "edge_bias": -0.2
+    }
+  },
+  "number_map": {
+    "q": "1",
+    "w": "2",
+    "e": "3",
+    "r": "4",
+    "t": "5",
+    "y": "6",
+    "u": "7",
+    "i": "8",
+    "o": "9",
+    "p": "0"
+  },
+  "allow_literal_digits": true,
+  "symbol_map": {
+    "n": ["，"],
+    "m": ["？"],
+    ";": [
+      "，", "。", "？", "！", "：", "；", "、",
+      "（", "）", "“", "”", "《", "》", "【", "】",
+      "……", "——", "·", "￥", "‘", "’", "「", "」",
+      ",", ".", "?", "!", ":", ";",
+      "(", ")", "[", "]", "{", "}", "<", ">",
+      "\"", "'", "`",
+      "/", "\\", "_", "-", "+", "=", "@", "#", "$", "%", "&", "*", "|", "~", "^"
+    ],
+    ",": ["，", "、", ","],
+    ".": ["。", "……", "."],
+    "?": ["？", "?"],
+    "!": ["！", "!"],
+    ":": ["：", ":"]
+  },
+  "decoder": {
+    "lm_weight": 0.50,
+    "char_lm_weight": 0.75,
+    "lex_weight": 0.35,
+    "switch_penalty": 0.35,
+    "raw_char_penalty": -12.0,
+    "raw_edge_bias": -2.0,
+    "allow_raw_fallback": true,
+    "beam_size": 96,
+    "max_per_state": 6,
+    "jianpin_min_len": 2,
+    "english_min_len": 2,
+    "max_number_len": 16,
+    "max_single_char_candidates": 12,
+    "max_word_candidates": 10
+  },
+  "typo": {
+    "enabled": true,
+    "fuzzy_enabled": false,
+    "sub_penalty": -6.2,
+    "transpose_penalty": -5.2,
+    "fuzzy_penalty": -2.0,
+    "max_word_typos": 1
+  },
+  "user_model": {
+    "enabled": true,
+    "profile_path": "data/user_profile.json",
+    "half_life_hours": 168.0,
+    "uni_weight": 1.6,
+    "bi_weight": 2.6,
+    "tri_weight": 3.6,
+    "max_boost": 7.5
+  },
+  "spatial": {
+    "layout_name": "qwerty",
+    "custom_layout": null,
+    "default_sigma": 0.50,
+    "spatial_weight": 2.6,
+    "max_touch_candidates": 4,
+    "touch_radius": 1.25,
+    "embedding_rbf_sigma": 0.85,
+    "embedding_fourier_freqs": 8
+  },
+  "context": {
+    "enabled": true,
+    "left_window_chars": 32,
+    "right_window_chars": 16,
+    "use_right_context": true,
+    "hotword_boost": 7.5,
+    "doc_word_boost": 4.5,
+    "doc_en_boost": 5.0,
+    "doc_num_boost": 3.2,
+    "doc_bigram_boost": 2.2,
+    "max_doc_terms": 8192,
+    "max_boost_per_edge": 12.0
+  },
+  "dict_packs": {
+    "enabled": true,
+    "max_boost_per_edge": 6.0,
+    "default_boost": 3.6,
+    "packs": []
+  }
+}

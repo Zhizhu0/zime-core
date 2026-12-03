@@ -1,0 +1,19 @@
+# Local agent instructions & working notes (keep local only, do not push)
+AGENTS.md
+GEMINI.md
+PROGRESS.md
+
+# Rust build artifacts
+/target/
+/target_*/
+
+# Large binary models, compiled lexicon caches & external base dicts (distributed via zime-packs)
+data/*.bin
+data/*.zlex
+data/rime_ice_zh.tsv
+data/user_profile.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.tmp

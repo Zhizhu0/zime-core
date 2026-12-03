@@ -1,0 +1,1795 @@
+# word	pinyin	freq
+# === 高频日常词汇与对话 ===
+你好	ni hao	95000
+您好	nin hao	45000
+早上好	zao shang hao	35000
+晚上好	wan shang hao	30000
+大家好	da jia hao	40000
+再见	zai jian	42000
+谢谢	xie xie	85000
+感谢	gan xie	50000
+不客气	bu ke qi	28000
+对不起	dui bu qi	40000
+不好意思	bu hao yi si	38000
+没关系	mei guan xi	42000
+请问	qing wen	55000
+麻烦	ma fan	38000
+好的	hao de	75000
+可以	ke yi	90000
+不行	bu xing	42000
+不是	bu shi	85000
+没有	mei you	95000
+不要	bu yao	65000
+不能	bu neng	68000
+不会	bu hui	62000
+不知道	bu zhi dao	58000
+知道	zhi dao	80000
+明白	ming bai	52000
+理解	li jie	55000
+觉得	jue de	78000
+认为	ren wei	65000
+希望	xi wang	72000
+需要	xu yao	85000
+想要	xiang yao	62000
+应该	ying gai	75000
+必须	bi xu	55000
+可能	ke neng	78000
+一定	yi ding	68000
+当然	dang ran	58000
+其实	qi shi	65000
+不过	bu guo	55000
+但是	dan shi	88000
+因为	yin wei	85000
+所以	suo yi	85000
+如果	ru guo	88000
+虽然	sui ran	65000
+而且	er qie	68000
+或者	huo zhe	72000
+还是	hai shi	78000
+然后	ran hou	76000
+接着	jie zhe	38000
+最后	zui hou	68000
+首先	shou xian	55000
+其次	qi ci	35000
+同时	tong shi	62000
+另外	ling wai	55000
+还有	hai you	72000
+以及	yi ji	62000
+关于	guan yu	65000
+对于	dui yu	68000
+通过	tong guo	72000
+根据	gen ju	65000
+按照	an zhao	52000
+什么	shen me	98000
+为什么	wei shen me	78000
+怎么	zen me	88000
+怎么样	zen me yang	62000
+哪里	na li	58000
+哪儿	na er	32000
+哪个	na ge	52000
+多少	duo shao	65000
+什么时候	shen me shi hou	55000
+我们	wo men	95000
+你们	ni men	72000
+他们	ta men	85000
+她们	ta men	45000
+大家	da jia	78000
+自己	zi ji	88000
+别人	bie ren	58000
+这个	zhe ge	92000
+那个	na ge	72000
+这些	zhe xie	70000
+那些	na xie	55000
+这里	zhe li	68000
+那里	na li	52000
+这样	zhe yang	78000
+那样	na yang	48000
+现在	xian zai	88000
+今天	jin tian	88000
+明天	ming tian	75000
+昨天	zuo tian	68000
+今年	jin nian	72000
+明年	ming nian	58000
+去年	qu nian	62000
+每天	mei tian	62000
+时候	shi hou	85000
+时间	shi jian	88000
+小时	xiao shi	62000
+分钟	fen zhong	55000
+早上	zao shang	52000
+上午	shang wu	48000
+中午	zhong wu	50000
+下午	xia wu	58000
+晚上	wan shang	65000
+周末	zhou mo	52000
+最近	zui jin	65000
+以前	yi qian	62000
+以后	yi hou	65000
+刚才	gang cai	45000
+马上	ma shang	55000
+已经	yi jing	88000
+正在	zheng zai	72000
+一直	yi zhi	68000
+总是	zong shi	55000
+经常	jing chang	62000
+非常	fei chang	78000
+特别	te bie	65000
+真的	zhen de	72000
+比较	bi jiao	68000
+有点	you dian	55000
+一点	yi dian	62000
+很多	hen duo	78000
+所有	suo you	72000
+全部	quan bu	62000
+完全	wan quan	68000
+直接	zhi jie	72000
+自动	zi dong	75000
+手动	shou dong	48000
+一起	yi qi	75000
+一样	yi yang	72000
+不同	bu tong	68000
+一般	yi ban	65000
+正常	zheng chang	68000
+默认	mo ren	62000
+喜欢	xi huan	85000
+开心	kai xin	55000
+高兴	gao xing	52000
+不错	bu cuo	62000
+厉害	li hai	48000
+方便	fang bian	65000
+简单	jian dan	68000
+复杂	fu za	58000
+重要	zhong yao	72000
+有用	you yong	52000
+好看	hao kan	50000
+好吃	hao chi	52000
+好玩	hao wan	45000
+天气	tian qi	68000
+吃饭	chi fan	65000
+喝水	he shui	42000
+喝茶	he cha	38000
+咖啡	ka fei	48000
+睡觉	shui jiao	55000
+休息	xiu xi	58000
+工作	gong zuo	85000
+学习	xue xi	82000
+生活	sheng huo	75000
+上班	shang ban	55000
+下班	xia ban	52000
+开会	kai hui	48000
+出门	chu men	45000
+回家	hui jia	58000
+旅游	lv you	52000
+电影	dian ying	58000
+音乐	yin yue	62000
+体育	ti yu	55000
+运动	yun dong	58000
+游戏	you xi	65000
+朋友	peng you	78000
+家人	jia ren	55000
+同学	tong xue	55000
+同事	tong shi	52000
+老师	lao shi	65000
+学生	xue sheng	62000
+妈妈	ma ma	65000
+爸爸	ba ba	62000
+中国	zhong guo	88000
+中国人	zhong guo ren	65000
+北京	bei jing	72000
+上海	shang hai	70000
+深圳	shen zhen	62000
+广州	guang zhou	58000
+杭州	hang zhou	58000
+西安	xi an	62000
+成都	cheng du	56000
+世界	shi jie	78000
+城市	cheng shi	62000
+地方	di fang	72000
+东西	dong xi	68000
+事情	shi qing	72000
+问题	wen ti	88000
+方法	fang fa	72000
+办法	ban fa	62000
+结果	jie guo	75000
+原因	yuan yin	68000
+意思	yi si	68000
+感觉	gan jue	72000
+想法	xiang fa	58000
+目标	mu biao	68000
+计划	ji hua	65000
+开始	kai shi	82000
+结束	jie shu	65000
+继续	ji xu	68000
+完成	wan cheng	72000
+实现	shi xian	75000
+解决	jie jue	72000
+处理	chu li	72000
+使用	shi yong	82000
+支持	zhi chi	78000
+提供	ti gong	70000
+包含	bao han	58000
+需要	xu yao	82000
+帮助	bang zhu	70000
+准备	zhun bei	68000
+决定	jue ding	68000
+选择	xuan ze	75000
+改变	gai bian	62000
+调整	tiao zheng	65000
+设置	she zhi	75000
+配置	pei zhi	72000
+开启	kai qi	58000
+打开	da kai	72000
+关闭	guan bi	68000
+切换	qie huan	68000
+保留	bao liu	58000
+删除	shan chu	60000
+增加	zeng jia	62000
+减少	jian shao	55000
+提高	ti gao	65000
+降低	jiang di	55000
+识别	shi bie	72000
+判断	pan duan	68000
+计算	ji suan	70000
+分析	fen xi	72000
+验证	yan zheng	68000
+测试	ce shi	78000
+调试	tiao shi	62000
+运行	yun xing	72000
+启动	qi dong	62000
+生成	sheng cheng	70000
+输出	shu chu	72000
+输入	shu ru	78000
+显示	xian shi	68000
+查看	cha kan	65000
+搜索	sou suo	65000
+查找	cha zhao	58000
+匹配	pi pei	62000
+排序	pai xu	60000
+重排	chong pai	58000
+粗排	cu pai	55000
+解码	jie ma	62000
+编码	bian ma	58000
+抄写	chao xie	45000
+打字	da zi	62000
+说话	shuo hua	58000
+聊天	liao tian	58000
+看书	kan shu	52000
+写字	xie zi	48000
+写作	xie zuo	52000
+阅读	yue du	58000
+编程	bian cheng	65000
+开发	kai fa	75000
+设计	she ji	72000
+构建	gou jian	62000
+优化	you hua	68000
+性能	xing neng	68000
+速度	su du	68000
+效率	xiao lv	65000
+体验	ti yan	68000
+效果	xiao guo	72000
+质量	zhi liang	65000
+能力	neng li	72000
+功能	gong neng	75000
+特点	te dian	58000
+优势	you shi	60000
+方案	fang an	72000
+规则	gui ze	72000
+逻辑	luo ji	62000
+架构	jia gou	65000
+核心	he xin	75000
+引擎	yin qing	72000
+模块	mo kuai	62000
+接口	jie kou	62000
+参数	can shu	62000
+权重	quan zhong	68000
+优先级	you xian ji	68000
+优先	you xian	65000
+自由度	zi you du	58000
+自由	zi you	62000
+灵活	ling huo	58000
+精准	jing zhun	58000
+准确	zhun que	65000
+正确	zheng que	68000
+错误	cuo wu	65000
+冲突	chong tu	55000
+歧义	qi yi	52000
+重码	chong ma	58000
+候选	hou xuan	68000
+词库	ci ku	62000
+词典	ci dian	62000
+词频	ci pin	55000
+语料	yu liao	55000
+语言	yu yan	70000
+模型	mo xing	78000
+小模型	xiao mo xing	58000
+大模型	da mo xing	65000
+人工智能	ren gong zhi neng	68000
+算法	suan fa	72000
+数据	shu ju	78000
+信息	xin xi	72000
+内容	nei rong	75000
+文本	wen ben	68000
+字符	zi fu	65000
+字符串	zi fu chuan	65000
+字母	zi mu	65000
+汉字	han zi	62000
+中文	zhong wen	75000
+英文	ying wen	75000
+英语	ying yu	62000
+数字	shu zi	75000
+符号	fu hao	75000
+标点	biao dian	62000
+拼音	pin yin	72000
+双拼	shuang pin	78000
+全拼	quan pin	75000
+简拼	jian pin	72000
+小鹤	xiao he	62000
+小鹤双拼	xiao he shuang pin	58000
+自然码	zi ran ma	55000
+微软	wei ruan	58000
+混输	hun shu	65000
+无模式	wu mo shi	62000
+输入法	shu ru fa	85000
+上下文	shang xia wen	72000
+前后文	qian hou wen	62000
+感知	gan zhi	62000
+输入框	shu ru kuang	62000
+页面	ye mian	68000
+元素	yuan su	62000
+屏幕	ping mu	58000
+窗口	chuang kou	58000
+界面	jie mian	68000
+命令行	ming ling hang	68000
+终端	zhong duan	60000
+电脑	dian nao	72000
+手机	shou ji	78000
+键盘	jian pan	65000
+系统	xi tong	78000
+软件	ruan jian	68000
+程序	cheng xu	72000
+代码	dai ma	78000
+文件	wen jian	75000
+项目	xiang mu	75000
+版本	ban ben	68000
+工具	gong ju	72000
+服务	fu wu	72000
+网络	wang luo	68000
+网页	wang ye	62000
+网站	wang zhan	62000
+答案	da an	68000
+示例	shi li	60000
+例子	li zi	60000
+步骤	bu zhou	60000
+第一步	di yi bu	65000
+第二步	di er bu	58000
+第三步	di san bu	55000
+阶段	jie duan	62000
+物品	wu pin	42000
+我要	wo yao	58000
+我想	wo xiang	65000
+我在	wo zai	62000
+我是	wo shi	68000
+我有	wo you	62000
+你在	ni zai	65000
+你是	ni shi	62000
+你有	ni you	58000
+小红书	xiao hong shu	55000
+网易	wang yi	45000
+网盘	wang pan	45000
+唯一	wei yi	52000
+千万	qian wan	52000
+逗号	dou hao	55000
+句号	ju hao	55000
+问号	wen hao	55000
+分号	fen hao	52000
+感叹号	gan tan hao	48000
+冒号	mao hao	48000
+括号	kuo hao	48000
+引号	yin hao	48000
+行行行	xing xing xing	45000
+行行行	hang hang xing	25000
+一行行	yi hang xing	15000
+
+# === 高频单字（覆盖常用普通话音节，便于自由组合造句）===
+的	de	120000
+了	le	105000
+是	shi	102000
+我	wo	100000
+不	bu	98000
+在	zai	96000
+有	you	95000
+人	ren	92000
+这	zhe	90000
+中	zhong	88000
+大	da	86000
+为	wei	84000
+上	shang	84000
+个	ge	85000
+国	guo	80000
+你	ni	98000
+他	ta	85000
+她	ta	65000
+它	ta	60000
+们	men	78000
+到	dao	82000
+说	shuo	80000
+和	he	88000
+要	yao	85000
+就	jiu	86000
+出	chu	78000
+会	hui	84000
+可	ke	76000
+也	ye	86000
+能	neng	84000
+对	dui	82000
+生	sheng	74000
+好	hao	92000
+看	kan	82000
+想	xiang	82000
+做	zuo	88000
+去	qu	84000
+来	lai	84000
+用	yong	82000
+把	ba	80000
+给	gei	80000
+让	rang	78000
+被	bei	74000
+从	cong	75000
+向	xiang	68000
+往	wang	60000
+跟	gen	68000
+比	bi	72000
+很	hen	86000
+太	tai	76000
+最	zui	80000
+更	geng	78000
+还	hai	82000
+都	dou	86000
+只	zhi	80000
+又	you	76000
+再	zai	76000
+才	cai	76000
+刚	gang	68000
+正	zheng	74000
+已	yi	70000
+将	jiang	72000
+没	mei	84000
+无	wu	74000
+非	fei	65000
+别	bie	70000
+吗	ma	82000
+呢	ne	78000
+吧	ba	78000
+啊	a	75000
+呀	ya	65000
+哦	o	62000
+嗯	en	58000
+哈	ha	55000
+得	de	78000
+地	de	75000
+地	di	72000
+着	zhe	76000
+过	guo	78000
+年	nian	88000
+月	yue	82000
+日	ri	78000
+天	tian	84000
+时	shi	80000
+分	fen	75000
+秒	miao	62000
+点	dian	78000
+号	hao	74000
+周	zhou	68000
+早	zao	68000
+晚	wan	68000
+新	xin	78000
+老	lao	72000
+多	duo	82000
+少	shao	75000
+小	xiao	82000
+长	chang	72000
+短	duan	62000
+高	gao	76000
+低	di	68000
+快	kuai	76000
+慢	man	66000
+远	yuan	65000
+近	jin	68000
+前	qian	76000
+后	hou	78000
+左	zuo	65000
+右	you	65000
+内	nei	70000
+外	wai	72000
+里	li	78000
+间	jian	70000
+下	xia	82000
+开	kai	78000
+关	guan	74000
+进	jin	74000
+回	hui	76000
+起	qi	76000
+走	zou	74000
+跑	pao	64000
+站	zhan	68000
+坐	zuo	68000
+吃	chi	74000
+喝	he	68000
+买	mai	72000
+卖	mai	64000
+拿	na	68000
+放	fang	72000
+找	zhao	76000
+问	wen	76000
+答	da	68000
+听	ting	74000
+读	du	70000
+写	xie	80000
+画	hua	65000
+打	da	78000
+发	fa	76000
+收	shou	70000
+送	song	68000
+带	dai	72000
+帮	bang	74000
+学	xue	76000
+教	jiao	66000
+玩	wan	68000
+试	shi	72000
+改	gai	72000
+加	jia	75000
+减	jian	65000
+换	huan	72000
+选	xuan	72000
+存	cun	66000
+取	qu	68000
+算	suan	72000
+查	cha	70000
+记	ji	70000
+忘	wang	62000
+懂	dong	68000
+爱	ai	76000
+怕	pa	64000
+等	deng	76000
+真	zhen	76000
+假	jia	62000
+空	kong	68000
+满	man	66000
+全	quan	76000
+半	ban	66000
+双	shuang	72000
+单	dan	70000
+每	mei	74000
+各	ge	70000
+某	mou	62000
+谁	shei	72000
+谁	shui	68000
+哪	na	74000
+几	ji	76000
+何	he	62000
+怎	zen	62000
+什	shen	65000
+么	me	70000
+一	yi	92000
+二	er	78000
+三	san	78000
+四	si	74000
+五	wu	74000
+六	liu	72000
+七	qi	72000
+八	ba	72000
+九	jiu	72000
+十	shi	76000
+百	bai	70000
+千	qian	70000
+万	wan	72000
+亿	yi	66000
+零	ling	66000
+第	di	76000
+次	ci	74000
+种	zhong	76000
+类	lei	68000
+位	wei	72000
+名	ming	72000
+件	jian	70000
+条	tiao	72000
+张	zhang	72000
+本	ben	74000
+段	duan	68000
+句	ju	70000
+字	zi	78000
+词	ci	76000
+页	ye	72000
+行	hang	68000
+行	xing	74000
+家	jia	78000
+手	shou	74000
+心	xin	76000
+头	tou	72000
+面	mian	74000
+口	kou	68000
+目	mu	66000
+眼	yan	68000
+耳	er	60000
+身	shen	70000
+力	li	72000
+气	qi	72000
+水	shui	76000
+火	huo	68000
+风	feng	70000
+雨	yu	68000
+雪	xue	64000
+山	shan	70000
+海	hai	70000
+花	hua	68000
+草	cao	62000
+树	shu	66000
+车	che	72000
+路	lu	74000
+门	men	72000
+房	fang	66000
+书	shu	74000
+笔	bi	66000
+纸	zhi	64000
+钱	qian	72000
+电	dian	74000
+光	guang	70000
+声	sheng	70000
+音	yin	72000
+色	se	68000
+白	bai	70000
+黑	hei	68000
+红	hong	70000
+蓝	lan	66000
+绿	lv	66000
+黄	huang	66000
+金	jin	68000
+银	yin	62000
+玉	yu	60000
+女	nv	72000
+男	nan	70000
+儿	er	68000
+子	zi	74000
+友	you	68000
+主	zhu	72000
+客	ke	66000
+王	wang	70000
+李	li	68000
+刘	liu	66000
+陈	chen	66000
+杨	yang	64000
+赵	zhao	62000
+周	zhou	64000
+吴	wu	62000
+徐	xu	60000
+孙	sun	60000
+马	ma	68000
+朱	zhu	60000
+胡	hu	60000
+郭	guo	58000
+林	lin	64000
+何	he	60000
+罗	luo	60000
+梁	liang	58000
+宋	song	58000
+郑	zheng	58000
+谢	xie	62000
+韩	han	58000
+唐	tang	60000
+冯	feng	56000
+于	yu	70000
+董	dong	56000
+萧	xiao	54000
+程	cheng	64000
+曹	cao	56000
+袁	yuan	56000
+邓	deng	56000
+许	xu	64000
+傅	fu	54000
+沈	shen	56000
+曾	ceng	60000
+彭	peng	56000
+吕	lv	56000
+苏	su	58000
+卢	lu	56000
+蒋	jiang	56000
+蔡	cai	56000
+贾	jia	54000
+丁	ding	58000
+魏	wei	56000
+薛	xue	54000
+叶	ye	62000
+阎	yan	52000
+余	yu	60000
+潘	pan	56000
+杜	du	56000
+戴	dai	58000
+夏	xia	62000
+钟	zhong	60000
+汪	wang	54000
+田	tian	62000
+任	ren	64000
+姜	jiang	54000
+范	fan	60000
+方	fang	70000
+石	shi	64000
+姚	yao	54000
+谭	tan	54000
+廖	liao	52000
+邹	zou	52000
+熊	xiong	56000
+陆	lu	60000
+郝	hao	52000
+孔	kong	56000
+崔	cui	54000
+康	kang	60000
+毛	mao	60000
+邱	qiu	52000
+秦	qin	58000
+江	jiang	64000
+史	shi	62000
+顾	gu	60000
+侯	hou	56000
+邵	shao	52000
+孟	meng	56000
+龙	long	64000
+段	duan	60000
+雷	lei	58000
+钱	qian	64000
+汤	tang	58000
+尹	yin	54000
+黎	li	56000
+易	yi	64000
+常	chang	68000
+武	wu	62000
+乔	qiao	56000
+贺	he	56000
+赖	lai	54000
+龚	gong	52000
+文	wen	74000
+而	er	74000
+且	qie	68000
+但	dan	76000
+却	que	70000
+虽	sui	62000
+因	yin	72000
+所	suo	74000
+以	yi	78000
+及	ji	70000
+与	yu	76000
+或	huo	72000
+若	ruo	62000
+如	ru	76000
+则	ze	68000
+即	ji	68000
+便	bian	70000
+仍	reng	64000
+并	bing	72000
+既	ji	62000
+由	you	70000
+按	an	68000
+据	ju	68000
+自	zi	74000
+至	zhi	68000
+于	yu	72000
+被	bei	74000
+朝	chao	62000
+向	xiang	68000
+经	jing	74000
+使	shi	74000
+令	ling	66000
+叫	jiao	72000
+请	qing	76000
+让	rang	76000
+先	xian	76000
+现	xian	74000
+线	xian	70000
+限	xian	64000
+显	xian	66000
+安	an	72000
+按	an	68000
+案	an	68000
+暗	an	62000
+昂	ang	52000
+奥	ao	60000
+傲	ao	54000
+包	bao	70000
+保	bao	70000
+报	bao	70000
+抱	bao	62000
+表	biao	72000
+标	biao	70000
+冰	bing	64000
+病	bing	66000
+步	bu	72000
+部	bu	74000
+布	bu	66000
+猜	cai	62000
+材	cai	64000
+菜	cai	66000
+参	can	66000
+藏	cang	60000
+策	ce	62000
+测	ce	68000
+层	ceng	68000
+差	cha	68000
+产	chan	72000
+场	chang	72000
+超	chao	68000
+成	cheng	78000
+城	cheng	70000
+承	cheng	64000
+持	chi	70000
+充	chong	64000
+重	chong	66000
+重	zhong	74000
+抽	chou	60000
+初	chu	68000
+除	chu	70000
+处	chu	72000
+穿	chuan	64000
+传	chuan	70000
+创	chuang	68000
+春	chun	66000
+纯	chun	66000
+词	ci	74000
+错	cuo	72000
+达	da	72000
+代	dai	74000
+待	dai	68000
+当	dang	76000
+党	dang	64000
+导	dao	68000
+道	dao	78000
+德	de	66000
+登	deng	64000
+底	di	70000
+定	ding	76000
+动	dong	76000
+东	dong	74000
+度	du	74000
+独	du	66000
+端	duan	66000
+队	dui	68000
+顿	dun	58000
+额	e	60000
+恶	e	60000
+恩	en	60000
+法	fa	76000
+反	fan	72000
+返	fan	64000
+饭	fan	68000
+防	fang	66000
+访	fang	64000
+飞	fei	68000
+费	fei	68000
+粉	fen	60000
+丰	feng	62000
+封	feng	62000
+否	fou	64000
+夫	fu	62000
+服	fu	70000
+复	fu	68000
+副	fu	62000
+富	fu	64000
+负	fu	66000
+附	fu	62000
+该	gai	72000
+概	gai	64000
+干	gan	72000
+感	gan	76000
+敢	gan	66000
+港	gang	62000
+告	gao	72000
+歌	ge	68000
+格	ge	70000
+根	gen	70000
+工	gong	76000
+公	gong	74000
+共	gong	72000
+功	gong	70000
+攻	gong	62000
+供	gong	68000
+构	gou	68000
+购	gou	64000
+够	gou	72000
+古	gu	66000
+故	gu	68000
+固	gu	64000
+观	guan	70000
+管	guan	72000
+广	guang	68000
+归	gui	64000
+规	gui	70000
+贵	gui	66000
+滚	gun	56000
+果	guo	76000
+害	hai	66000
+含	han	64000
+寒	han	58000
+航	hang	62000
+核	he	68000
+合	he	74000
+河	he	66000
+很	hen	86000
+横	heng	58000
+衡	heng	58000
+洪	hong	56000
+厚	hou	62000
+候	hou	72000
+呼	hu	64000
+护	hu	66000
+互	hu	66000
+户	hu	66000
+化	hua	74000
+划	hua	68000
+话	hua	78000
+怀	huai	64000
+坏	huai	66000
+欢	huan	74000
+环	huan	66000
+缓	huan	60000
+荒	huang	56000
+灰	hui	60000
+挥	hui	60000
+恢	hui	60000
+混	hun	66000
+活	huo	74000
+获	huo	68000
+货	huo	64000
+基	ji	72000
+机	ji	78000
+积	ji	66000
+极	ji	72000
+集	ji	70000
+级	ji	72000
+急	ji	66000
+技	ji	70000
+际	ji	68000
+济	ji	66000
+继	ji	68000
+寄	ji	58000
+架	jia	66000
+价	jia	70000
+驾	jia	60000
+坚	jian	66000
+简	jian	70000
+见	jian	78000
+建	jian	74000
+健	jian	64000
+渐	jian	64000
+讲	jiang	72000
+降	jiang	66000
+交	jiao	72000
+角	jiao	68000
+脚	jiao	64000
+较	jiao	70000
+接	jie	76000
+阶	jie	66000
+街	jie	64000
+节	jie	70000
+结	jie	76000
+解	jie	74000
+界	jie	72000
+借	jie	64000
+今	jin	78000
+紧	jin	68000
+仅	jin	70000
+尽	jin	68000
+禁	jin	62000
+京	jing	70000
+精	jing	70000
+景	jing	66000
+警	jing	62000
+净	jing	62000
+静	jing	66000
+镜	jing	62000
+境	jing	68000
+竞	jing	62000
+究	jiu	68000
+久	jiu	70000
+酒	jiu	66000
+旧	jiu	66000
+救	jiu	64000
+居	ju	66000
+局	ju	70000
+举	ju	66000
+具	ju	72000
+剧	ju	64000
+距	ju	62000
+聚	ju	62000
+卷	juan	60000
+决	jue	72000
+绝	jue	68000
+觉	jue	76000
+军	jun	66000
+均	jun	64000
+卡	ka	66000
+抗	kang	62000
+考	kao	68000
+靠	kao	68000
+科	ke	72000
+颗	ke	60000
+克	ke	64000
+刻	ke	68000
+课	ke	68000
+肯	ken	68000
+控	kong	68000
+苦	ku	66000
+库	ku	70000
+跨	kua	60000
+块	kuai	72000
+宽	kuan	62000
+款	kuan	66000
+框	kuang	66000
+况	kuang	68000
+矿	kuang	56000
+亏	kui	58000
+困	kun	64000
+扩	kuo	62000
+括	kuo	62000
+拉	la	70000
+啦	la	64000
+兰	lan	60000
+览	lan	62000
+懒	lan	58000
+浪	lang	62000
+劳	lao	64000
+乐	le	72000
+累	lei	66000
+冷	leng	66000
+离	li	72000
+理	li	78000
+礼	li	64000
+立	li	74000
+利	li	72000
+例	li	70000
+历	li	68000
+励	li	60000
+连	lian	72000
+联	lian	70000
+脸	lian	68000
+练	lian	68000
+恋	lian	60000
+良	liang	66000
+凉	liang	62000
+两	liang	78000
+亮	liang	68000
+量	liang	74000
+聊	liao	66000
+料	liao	68000
+列	lie	70000
+烈	lie	60000
+临	lin	64000
+邻	lin	60000
+灵	ling	68000
+领	ling	70000
+另	ling	70000
+流	liu	74000
+留	liu	72000
+楼	lou	66000
+漏	lou	60000
+露	lu	62000
+录	lu	68000
+旅	lv	66000
+律	lv	66000
+率	lv	66000
+乱	luan	66000
+略	lve	62000
+论	lun	70000
+轮	lun	64000
+落	luo	70000
+逻	luo	62000
+码	ma	74000
+迈	mai	58000
+脉	mai	58000
+忙	mang	68000
+盲	mang	56000
+猫	mao	64000
+冒	mao	62000
+贸	mao	60000
+貌	mao	60000
+美	mei	76000
+妹	mei	62000
+媒	mei	62000
+梦	meng	68000
+迷	mi	64000
+密	mi	66000
+秘	mi	62000
+免	mian	68000
+勉	mian	56000
+描	miao	62000
+妙	miao	64000
+灭	mie	60000
+民	min	72000
+敏	min	62000
+明	ming	78000
+命	ming	72000
+摸	mo	62000
+模	mo	74000
+磨	mo	60000
+魔	mo	60000
+末	mo	66000
+默	mo	68000
+谋	mou	58000
+母	mu	70000
+木	mu	64000
+幕	mu	64000
+耐	nai	62000
+奶	nai	62000
+南	nan	70000
+难	nan	76000
+脑	nao	72000
+闹	nao	62000
+嫩	nen	54000
+拟	ni	62000
+逆	ni	60000
+念	nian	68000
+娘	niang	60000
+鸟	niao	62000
+您	nin	76000
+宁	ning	64000
+牛	niu	66000
+扭	niu	56000
+农	nong	64000
+浓	nong	60000
+弄	nong	66000
+努	nu	64000
+怒	nu	60000
+暖	nuan	64000
+挪	nuo	56000
+诺	nuo	60000
+欧	ou	62000
+偶	ou	62000
+爬	pa	60000
+拍	pai	68000
+排	pai	72000
+派	pai	64000
+盘	pan	68000
+判	pan	68000
+盼	pan	60000
+旁	pang	66000
+胖	pang	60000
+抛	pao	58000
+陪	pei	64000
+培	pei	62000
+配	pei	72000
+喷	pen	56000
+盆	pen	56000
+朋	peng	72000
+碰	peng	64000
+批	pi	66000
+皮	pi	64000
+疲	pi	58000
+匹	pi	64000
+篇	pian	66000
+偏	pian	64000
+片	pian	72000
+骗	pian	60000
+漂	piao	64000
+票	piao	66000
+拼	pin	74000
+品	pin	72000
+频	pin	68000
+平	ping	76000
+评	ping	68000
+屏	ping	66000
+瓶	ping	60000
+破	po	68000
+迫	po	62000
+剖	pou	54000
+扑	pu	58000
+铺	pu	62000
+普	pu	70000
+谱	pu	62000
+期	qi	74000
+齐	qi	66000
+奇	qi	68000
+骑	qi	62000
+企	qi	66000
+启	qi	68000
+弃	qi	62000
+器	qi	70000
+恰	qia	60000
+签	qian	64000
+潜	qian	62000
+浅	qian	62000
+欠	qian	60000
+枪	qiang	62000
+强	qiang	74000
+墙	qiang	64000
+抢	qiang	64000
+悄	qiao	58000
+敲	qiao	62000
+桥	qiao	64000
+巧	qiao	64000
+切	qie	72000
+亲	qin	70000
+勤	qin	60000
+青	qing	68000
+轻	qing	72000
+清	qing	74000
+情	qing	76000
+晴	qing	62000
+庆	qing	62000
+穷	qiong	62000
+秋	qiu	64000
+求	qiu	74000
+球	qiu	70000
+区	qu	72000
+趋	qu	62000
+曲	qu	64000
+趣	qu	68000
+圈	quan	66000
+权	quan	72000
+泉	quan	60000
+劝	quan	60000
+缺	que	68000
+确	que	74000
+群	qun	70000
+然	ran	76000
+燃	ran	60000
+染	ran	60000
+绕	rao	62000
+热	re	74000
+认	ren	76000
+忍	ren	62000
+仍	reng	66000
+扔	reng	60000
+荣	rong	64000
+容	rong	74000
+融	rong	64000
+柔	rou	60000
+肉	rou	66000
+入	ru	78000
+软	ruan	70000
+锐	rui	58000
+润	run	60000
+弱	ruo	64000
+撒	sa	58000
+赛	sai	66000
+散	san	66000
+桑	sang	54000
+扫	sao	64000
+森	sen	60000
+杀	sha	64000
+沙	sha	64000
+啥	sha	66000
+傻	sha	60000
+晒	shai	60000
+删	shan	66000
+闪	shan	62000
+善	shan	66000
+商	shang	72000
+伤	shang	66000
+赏	shang	62000
+尚	shang	62000
+烧	shao	64000
+绍	shao	62000
+社	she	70000
+设	she	76000
+射	she	62000
+摄	she	60000
+涉	she	62000
+深	shen	74000
+申	shen	64000
+审	shen	64000
+神	shen	72000
+甚	shen	64000
+升	sheng	68000
+省	sheng	70000
+胜	sheng	68000
+剩	sheng	66000
+盛	sheng	64000
+师	shi	72000
+失	shi	70000
+施	shi	64000
+湿	shi	60000
+诗	shi	64000
+实	shi	78000
+识	shi	74000
+食	shi	68000
+始	shi	74000
+士	shi	66000
+市	shi	74000
+示	shi	74000
+式	shi	76000
+事	shi	82000
+势	shi	68000
+视	shi	72000
+室	shi	68000
+适	shi	70000
+释	shi	64000
+首	shou	72000
+守	shou	66000
+受	shou	74000
+授	shou	62000
+售	shou	62000
+瘦	shou	60000
+输	shu	78000
+舒	shu	66000
+熟	shu	66000
+暑	shu	58000
+属	shu	68000
+术	shu	70000
+述	shu	64000
+数	shu	78000
+刷	shua	64000
+衰	shuai	56000
+帅	shuai	64000
+甩	shuai	58000
+爽	shuang	64000
+睡	shui	70000
+税	shui	62000
+顺	shun	70000
+瞬	shun	60000
+硕	shuo	58000
+丝	si	64000
+司	si	68000
+私	si	64000
+思	si	74000
+死	si	68000
+似	si	68000
+寺	si	58000
+松	song	66000
+搜	sou	66000
+俗	su	60000
+素	su	68000
+速	su	72000
+宿	su	60000
+塑	su	58000
+诉	su	68000
+酸	suan	62000
+随	sui	72000
+岁	sui	72000
+碎	sui	60000
+损	sun	62000
+缩	suo	62000
+锁	suo	64000
+索	suo	66000
+塔	ta	60000
+踏	ta	60000
+台	tai	72000
+态	tai	72000
+谈	tan	70000
+弹	tan	64000
+探	tan	66000
+叹	tan	60000
+堂	tang	64000
+躺	tang	62000
+糖	tang	62000
+涛	tao	58000
+逃	tao	62000
+淘	tao	60000
+讨	tao	68000
+套	tao	68000
+特	te	74000
+疼	teng	62000
+腾	teng	62000
+梯	ti	60000
+提	ti	78000
+题	ti	78000
+体	ti	76000
+替	ti	66000
+添	tian	66000
+甜	tian	64000
+填	tian	64000
+挑	tiao	66000
+调	tiao	72000
+跳	tiao	68000
+贴	tie	66000
+铁	tie	66000
+厅	ting	62000
+停	ting	70000
+庭	ting	64000
+挺	ting	70000
+通	tong	78000
+同	tong	78000
+童	tong	62000
+统	tong	74000
+痛	tong	66000
+偷	tou	60000
+投	tou	68000
+透	tou	66000
+突	tu	68000
+图	tu	74000
+徒	tu	58000
+涂	tu	58000
+途	tu	64000
+土	tu	66000
+吐	tu	64000
+兔	tu	58000
+团	tuan	68000
+推	tui	72000
+退	tui	68000
+腿	tui	62000
+吞	tun	56000
+托	tuo	64000
+拖	tuo	62000
+脱	tuo	64000
+妥	tuo	60000
+拓	tuo	60000
+挖	wa	62000
+哇	wa	60000
+娃	wa	58000
+瓦	wa	58000
+弯	wan	60000
+完	wan	78000
+碗	wan	60000
+网	wang	74000
+望	wang	74000
+危	wei	64000
+威	wei	62000
+微	wei	70000
+唯	wei	66000
+维	wei	68000
+伟	wei	64000
+尾	wei	64000
+委	wei	64000
+卫	wei	64000
+未	wei	72000
+味	wei	68000
+胃	wei	58000
+谓	wei	62000
+温	wen	68000
+闻	wen	68000
+稳	wen	68000
+翁	weng	52000
+握	wo	66000
+卧	wo	58000
+屋	wu	64000
+污	wu	58000
+乌	wu	58000
+午	wu	68000
+舞	wu	64000
+务	wu	74000
+物	wu	76000
+误	wu	70000
+悟	wu	62000
+西	xi	76000
+吸	xi	66000
+希	xi	72000
+息	xi	72000
+稀	xi	60000
+习	xi	74000
+席	xi	64000
+袭	xi	58000
+洗	xi	66000
+喜	xi	76000
+系	xi	76000
+细	xi	72000
+戏	xi	70000
+瞎	xia	58000
+狭	xia	56000
+峡	xia	58000
+吓	xia	62000
+仙	xian	62000
+鲜	xian	66000
+闲	xian	62000
+弦	xian	56000
+嫌	xian	60000
+险	xian	68000
+县	xian	64000
+献	xian	62000
+陷	xian	60000
+乡	xiang	64000
+相	xiang	78000
+香	xiang	66000
+箱	xiang	64000
+详	xiang	66000
+祥	xiang	60000
+享	xiang	68000
+响	xiang	70000
+项	xiang	72000
+象	xiang	72000
+像	xiang	76000
+消	xiao	72000
+销	xiao	64000
+晓	xiao	66000
+孝	xiao	58000
+校	xiao	70000
+笑	xiao	72000
+效	xiao	74000
+些	xie	78000
+协	xie	66000
+斜	xie	58000
+携	xie	60000
+鞋	xie	62000
+泄	xie	56000
+卸	xie	58000
+欣	xin	62000
+辛	xin	62000
+薪	xin	60000
+信	xin	78000
+兴	xing	72000
+星	xing	70000
+刑	xing	58000
+形	xing	72000
+型	xing	76000
+醒	xing	66000
+幸	xing	68000
+性	xing	78000
+姓	xing	64000
+凶	xiong	58000
+兄	xiong	62000
+胸	xiong	60000
+雄	xiong	64000
+休	xiu	68000
+修	xiu	72000
+秀	xiu	66000
+袖	xiu	56000
+须	xu	68000
+虚	xu	64000
+需	xu	78000
+序	xu	72000
+叙	xu	60000
+蓄	xu	58000
+绪	xu	62000
+续	xu	70000
+宣	xuan	64000
+悬	xuan	58000
+旋	xuan	60000
+炫	xuan	56000
+削	xue	56000
+穴	xue	56000
+血	xue	66000
+寻	xun	66000
+巡	xun	58000
+询	xun	64000
+循	xun	62000
+训	xun	68000
+讯	xun	66000
+迅	xun	64000
+压	ya	68000
+牙	ya	62000
+芽	ya	56000
+雅	ya	62000
+亚	ya	66000
+烟	yan	64000
+延	yan	66000
+严	yan	68000
+言	yan	74000
+岩	yan	58000
+沿	yan	64000
+研	yan	72000
+盐	yan	60000
+颜	yan	66000
+演	yan	68000
+厌	yan	60000
+宴	yan	58000
+验	yan	72000
+焰	yan	56000
+央	yang	64000
+扬	yang	62000
+羊	yang	62000
+阳	yang	70000
+洋	yang	66000
+仰	yang	58000
+养	yang	68000
+样	yang	80000
+腰	yao	60000
+邀	yao	64000
+摇	yao	62000
+遥	yao	62000
+咬	yao	60000
+药	yao	66000
+耀	yao	60000
+爷	ye	64000
+野	ye	64000
+业	ye	76000
+夜	ye	70000
+液	ye	60000
+衣	yi	68000
+依	yi	70000
+医	yi	68000
+仪	yi	62000
+宜	yi	64000
+移	yi	68000
+遗	yi	62000
+疑	yi	66000
+乙	yi	58000
+艺	yi	68000
+议	yi	70000
+异	yi	66000
+译	yi	64000
+益	yi	66000
+意	yi	80000
+毅	yi	58000
+翼	yi	58000
+阴	yin	64000
+引	yin	72000
+饮	yin	62000
+隐	yin	64000
+印	yin	68000
+应	ying	78000
+英	ying	76000
+营	ying	68000
+迎	ying	68000
+盈	ying	60000
+影	ying	72000
+映	ying	64000
+硬	ying	68000
+拥	yong	66000
+永	yong	68000
+勇	yong	64000
+涌	yong	60000
+优	you	74000
+忧	you	62000
+悠	you	60000
+尤	you	66000
+邮	you	64000
+犹	you	60000
+油	you	68000
+游	you	72000
+诱	you	60000
+幼	you	60000
+鱼	yu	68000
+娱	yu	60000
+渔	yu	56000
+愉	yu	60000
+愚	yu	56000
+宇	yu	64000
+羽	yu	58000
+语	yu	76000
+预	yu	70000
+域	yu	68000
+欲	yu	62000
+遇	yu	70000
+喻	yu	58000
+御	yu	58000
+愈	yu	60000
+誉	yu	60000
+元	yuan	74000
+园	yuan	66000
+员	yuan	72000
+原	yuan	76000
+圆	yuan	66000
+援	yuan	62000
+源	yuan	72000
+缘	yuan	64000
+院	yuan	70000
+愿	yuan	72000
+约	yue	70000
+越	yue	76000
+跃	yue	62000
+阅	yue	66000
+云	yun	72000
+匀	yun	56000
+允	yun	66000
+运	yun	76000
+孕	yun	56000
+韵	yun	60000
+杂	za	66000
+灾	zai	62000
+载	zai	68000
+暂	zan	66000
+赞	zan	68000
+脏	zang	60000
+遭	zao	62000
+造	zao	72000
+燥	zao	58000
+责	ze	68000
+择	ze	70000
+贼	zei	56000
+增	zeng	70000
+赠	zeng	60000
+扎	za	58000
+扎	zha	60000
+炸	zha	62000
+摘	zhai	60000
+宅	zhai	60000
+窄	zhai	60000
+债	zhai	60000
+占	zhan	68000
+战	zhan	70000
+展	zhan	72000
+斩	zhan	58000
+章	zhang	68000
+掌	zhang	66000
+涨	zhang	66000
+丈	zhang	60000
+账	zhang	66000
+障	zhang	66000
+招	zhao	68000
+照	zhao	74000
+召	zhao	62000
+折	zhe	66000
+哲	zhe	60000
+者	zhe	76000
+珍	zhen	64000
+针	zhen	66000
+侦	zhen	58000
+诊	zhen	58000
+枕	zhen	56000
+阵	zhen	66000
+振	zhen	62000
+镇	zhen	64000
+震	zhen	62000
+争	zheng	70000
+征	zheng	66000
+挣	zheng	60000
+整	zheng	74000
+政	zheng	72000
+证	zheng	74000
+症	zheng	62000
+之	zhi	78000
+支	zhi	74000
+汁	zhi	58000
+织	zhi	66000
+知	zhi	78000
+肢	zhi	56000
+直	zhi	78000
+值	zhi	74000
+职	zhi	68000
+植	zhi	64000
+执	zhi	68000
+止	zhi	70000
+旨	zhi	58000
+指	zhi	76000
+志	zhi	68000
+治	zhi	70000
+制	zhi	74000
+质	zhi	74000
+智	zhi	72000
+致	zhi	70000
+置	zhi	74000
+终	zhong	74000
+忠	zhong	62000
+肿	zhong	56000
+众	zhong	70000
+舟	zhou	58000
+洲	zhou	62000
+轴	zhou	60000
+昼	zhou	56000
+骤	zhou	60000
+珠	zhu	62000
+诸	zhu	60000
+猪	zhu	62000
+竹	zhu	62000
+逐	zhu	66000
+煮	zhu	60000
+嘱	zhu	56000
+助	zhu	74000
+注	zhu	76000
+住	zhu	76000
+驻	zhu	60000
+柱	zhu	60000
+祝	zhu	68000
+著	zhu	66000
+筑	zhu	64000
+抓	zhua	66000
+专	zhuan	74000
+砖	zhuan	58000
+转	zhuan	74000
+赚	zhuan	64000
+装	zhuang	74000
+壮	zhuang	62000
+状	zhuang	72000
+撞	zhuang	62000
+追	zhui	68000
+准	zhun	76000
+桌	zhuo	66000
+捉	zhuo	60000
+卓	zhuo	60000
+资	zi	74000
+姿	zi	62000
+滋	zi	56000
+紫	zi	62000
+宗	zong	62000
+综	zong	66000
+总	zong	78000
+纵	zong	62000
+租	zu	64000
+足	zu	72000
+族	zu	68000
+阻	zu	64000
+组	zu	74000
+祖	zu	64000
+钻	zuan	60000
+嘴	zui	66000
+罪	zui	64000
+醉	zui	62000
+尊	zun	64000
+遵	zun	62000
+作	zuo	82000
+座	zuo	68000
