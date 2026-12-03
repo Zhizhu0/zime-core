@@ -29,11 +29,14 @@ pub(super) fn emit_jianpin_at(
     // Expands non-hard spatial candidates (`soft_primary_keys`, capped at 2) and queries base lexicon,
     // user Jianpin overlay, active context Jianpin, and dictionary-pack Jianpin uniformly.
     let mut partials: Vec<(String, f64)> = vec![(String::new(), 0.0)];
-    for len in 1..=max_len {
+    let is_t9 = ctx.resolved[i].is_key_group();
+    let eff_max_len = if is_t9 { max_len.min(4) } else { max_len };
+    for len in 1..=eff_max_len {
         let tok = &ctx.resolved[i + len - 1];
+        let take_n = if tok.is_key_group() { 4 } else { 2 };
         let mut next_partials: HashMap<String, f64> = HashMap::new();
         for (prefix, sc) in &partials {
-            for (ch, sp) in tok.soft_primary_keys().take(2) {
+            for (ch, sp) in tok.soft_primary_keys().take(take_n) {
                 if !ch.is_ascii_lowercase() {
                     continue;
                 }
@@ -59,11 +62,13 @@ pub(super) fn emit_jianpin_at(
         }
         let mut sorted: Vec<(String, f64)> = next_partials.into_iter().collect();
         sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
-        sorted.truncate(8);
+        sorted.truncate(if is_t9 { 24 } else { 8 });
         if len >= min_len {
             for (key, sc) in &sorted {
+                let mut emitted_words: Vec<String> = Vec::new();
                 ctx.lexicon
                     .for_each_jianpin(key, ctx.config.decoder.max_word_candidates, |entry| {
+                        emitted_words.push(entry.word.to_string());
                         let tid = ctx.lm.get_id(entry.word);
                         let cids = chinese_char_ids(entry.word, ctx.char_lm);
                         out.push(LatticeEdge {
@@ -84,10 +89,36 @@ pub(super) fn emit_jianpin_at(
                     });
                 if let Some(c) = ctx.active_ctx {
                     if let Some(words) = c.zh_jianpin.get(key) {
+                        let sp_active_here = ctx.config.channels.is_enabled(ChannelKind::Shuangpin)
+                            && ctx.sp_decoder.is_active();
+                        let collides_sp_pair = sp_active_here
+                            && len == 2
+                            && key.len() == 2
+                            && !ctx
+                                .sp_decoder
+                                .decode_pair_ids(
+                                    key.as_bytes()[0] as char,
+                                    key.as_bytes()[1] as char,
+                                )
+                                .is_empty();
                         for word in words.iter().take(6) {
+                            if emitted_words.iter().any(|w| w == word) {
+                                continue;
+                            }
                             let lm_key = context_zh_lm_key(word);
+                            if collides_sp_pair && ctx.lexicon.contains_zh_word(&lm_key) {
+                                continue;
+                            }
                             let tid = ctx.lm.get_id(&lm_key);
                             let cids = chinese_char_ids(&lm_key, ctx.char_lm);
+                            // Known dictionary words promoted via context Jianpin use a modest
+                            // lexicon prior (instead of 0.0) so routine 2-char page words do not
+                            // overpower high-frequency static entries unless backed by context/LM.
+                            let ctx_lex_lp = if len <= 2 && ctx.lexicon.contains_zh_word(&lm_key) {
+                                -2.5
+                            } else {
+                                0.0
+                            };
                             out.push(LatticeEdge {
                                 start: i,
                                 end: i + len,
@@ -96,9 +127,9 @@ pub(super) fn emit_jianpin_at(
                                 lm_token_id: tid,
                                 char_lm_ids: cids,
                                 syl_ids: Vec::new(),
-                            syl_lens: Vec::new(),
+                                syl_lens: Vec::new(),
                                 channel: ChannelKind::Jianpin,
-                                lex_log_prob: 0.0,
+                                lex_log_prob: ctx_lex_lp,
                                 reading_log_prob: 0.0,
                                 typo_score: *sc,
                                 is_typo: false,
@@ -153,6 +184,28 @@ pub(super) fn emit_number_at(
         let tok = &ctx.resolved[i + len - 1];
         let mut next_map: HashMap<String, (f64, bool)> = HashMap::new();
         for (prefix, sc, used_lmap) in &partials {
+            if tok.is_key_group() {
+                // On a key-group / T9 keypad, treat the pressed digit key itself as the literal
+                // digit instead of applying letter-to-number maps (`q->1`, `p->0`) to expanded T9 letters.
+                let ch = tok.display_char;
+                if ctx.config.allow_literal_digits && ch.is_ascii_digit() {
+                    let nsc = sc - 0.05;
+                    if nsc >= -6.5 {
+                        let mut nd = String::with_capacity(prefix.len() + 1);
+                        nd.push_str(prefix);
+                        nd.push(ch);
+                        next_map
+                            .entry(nd)
+                            .and_modify(|v| {
+                                if nsc > v.0 {
+                                    *v = (nsc, *used_lmap);
+                                }
+                            })
+                            .or_insert((nsc, *used_lmap));
+                    }
+                }
+                continue;
+            }
             for (ch, sp) in tok.soft_primary_keys() {
                 let (mapped, is_lmap) = if let Some(&d) = ctx.config.number_map.get(&ch) {
                     (Some(d), true)
@@ -262,8 +315,9 @@ pub(super) fn emit_english_at(
         }
 
         let mut next_map: HashMap<String, f64> = HashMap::new();
+        let take_n = if tok.is_key_group() { 4 } else { 3 };
         for (prefix, sc) in &partials {
-            for (ch, sp) in tok.soft_primary_keys().take(3) {
+            for (ch, sp) in tok.soft_primary_keys().take(take_n) {
                 if !ch.is_ascii_lowercase() {
                     continue;
                 }
@@ -443,7 +497,8 @@ pub(super) fn emit_english_at(
                 }
             }
 
-            if allow_typo && !any_hit && primary_alive && len >= 4 {
+            if allow_typo && !any_hit && primary_alive && len >= 4 && !ctx.resolved[i].is_key_group()
+            {
                 emit_english_typo_edges(ctx, i, len, &primary_buf, &cids, out);
             }
         }

@@ -136,7 +136,7 @@ pub fn token_shuangpin_candidates(
         }
     }
 
-    if !allow_typo {
+    if !allow_typo || t0.is_key_group() || t1.is_key_group() {
         return out;
     }
 
@@ -300,7 +300,17 @@ pub fn token_quanpin_candidates_at(
         &mut out,
     );
 
-    if !allow_typo {
+    let any_key_group = (0..max_len).any(|k| resolved[pos + k].is_key_group());
+    if !allow_typo || any_key_group {
+        if any_key_group {
+            // Prioritize longer exact Quanpin syllables (e.g. `zhong`, `huang`, `ni`)
+            // over 1-letter vowels (`a`, `e`, `o`) so T9 DFS hits multi-char words first.
+            out.sort_by(|a, b| {
+                a.3.cmp(&b.3)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.total_cmp(&a.2))
+            });
+        }
         return out;
     }
 

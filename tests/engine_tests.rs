@@ -2807,3 +2807,73 @@ fn test_quanpin_mixed_jianpin_initials_and_auto_segmented_preedit() {
         );
     }
 }
+
+#[test]
+fn test_context_jianpin_sp_off_left_en_overlay_and_t9_key1_perf() {
+    let mut engine = load_engine();
+
+    // 1. Shuangpin OFF + `文件传输助手` in page context -> `wjcszs` must decode `文件传输助手` #1
+    engine.config_mut().channels.shuangpin.enabled = false;
+    engine.set_page_context("微信聊天列表：文件传输助手", &[]);
+    let r_page = engine.decode("wjcszs", 5);
+    assert_eq!(
+        r_page[0].text, "文件传输助手",
+        "Shuangpin OFF + page context `文件传输助手` must rank #1 for `wjcszs`, got {:?}",
+        r_page.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // Also works when `文件传输助手` appears ONLY in `left_context` (no page context)
+    engine.set_page_context("", &[]);
+    engine.set_left_context("我刚刚发给了文件传输助手，再次打开");
+    let r_left = engine.decode("wjcszs", 5);
+    assert_eq!(
+        r_left[0].text, "文件传输助手",
+        "Shuangpin OFF + left_context `文件传输助手` must rank #1 for `wjcszs`, got {:?}",
+        r_left.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 2. English words in `left_context` (e.g. Microsoft Word TSF surrounding text without page UIA)
+    //    must trigger `needs_left_context_overlay` and boost exact English surface variants.
+    engine.set_page_context("", &[]);
+    engine.set_left_context("In this paper we evaluate QwenOmni and TensorRT ");
+    let r_en = engine.decode("tensorrt", 5);
+    assert!(
+        r_en.iter().take(2).any(|c| c.text == "TensorRT"),
+        "English word `TensorRT` in left_context must appear in top-2 for `tensorrt`, got {:?}",
+        r_en.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 3. T9 9-key layout: key '1' maps to ';' + '1', and long T9 sequences decode fast (<200ms).
+    let mut t9_groups = std::collections::HashMap::new();
+    t9_groups.insert('1', vec![';']);
+    t9_groups.insert('2', vec!['a', 'b', 'c']);
+    t9_groups.insert('3', vec!['d', 'e', 'f']);
+    t9_groups.insert('4', vec!['g', 'h', 'i']);
+    t9_groups.insert('5', vec!['j', 'k', 'l']);
+    t9_groups.insert('6', vec!['m', 'n', 'o']);
+    t9_groups.insert('7', vec!['p', 'q', 'r', 's']);
+    t9_groups.insert('8', vec!['t', 'u', 'v']);
+    t9_groups.insert('9', vec!['w', 'x', 'y', 'z']);
+    engine.config_mut().spatial.key_groups = t9_groups;
+    engine.set_left_context("");
+
+    let r_one = engine.decode("1", 10);
+    assert!(
+        r_one.iter().any(|c| c.text == "，") && r_one.iter().any(|c| c.text == "1"),
+        "T9 key `1` must emit both punctuation (`，`) and literal `1`, got {:?}",
+        r_one.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    let t0 = std::time::Instant::now();
+    let r_t9 = engine.decode("64426966361", 5);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(
+        !r_t9.is_empty(),
+        "T9 sequence `64426966361` should produce candidates"
+    );
+    assert!(
+        elapsed_ms < 200,
+        "T9 11-key decode should be fast (<200ms), took {}ms",
+        elapsed_ms
+    );
+}

@@ -85,6 +85,8 @@ pub(super) fn emit_shuangpin_at(
 ) {
     let mut syl_path: Vec<u16> = Vec::with_capacity(8);
     let mut syl_lens: Vec<u8> = Vec::with_capacity(8);
+    let is_t9 = ctx.resolved[i].is_key_group();
+    let edge_cap = if is_t9 { out.len() + 120 } else { usize::MAX };
     dfs_shuangpin(
         ctx,
         i,
@@ -93,6 +95,7 @@ pub(super) fn emit_shuangpin_at(
         0,
         0,
         0.0,
+        edge_cap,
         &mut syl_path,
         &mut syl_lens,
         ctx.lexicon.primary_trie(),
@@ -102,6 +105,7 @@ pub(super) fn emit_shuangpin_at(
     if let Some(overlay) = ctx.lexicon.overlay_trie() {
         syl_path.clear();
         syl_lens.clear();
+        let overlay_cap = if is_t9 { out.len() + 40 } else { usize::MAX };
         dfs_shuangpin(
             ctx,
             i,
@@ -110,6 +114,7 @@ pub(super) fn emit_shuangpin_at(
             0,
             0,
             0.0,
+            overlay_cap,
             &mut syl_path,
             &mut syl_lens,
             overlay,
@@ -167,7 +172,7 @@ pub(super) fn emit_shuangpin_at(
     }
 
     // Cross-syllable transposition for 2- and 3-char Shuangpin words (e.g. `nhic` -> `nihc` -> `你好`)
-    if ctx.config.typo.enabled {
+    if ctx.config.typo.enabled && !ctx.resolved[i].is_key_group() {
         add_shuangpin_cross_transpositions(ctx, i, out);
     }
 }
@@ -180,6 +185,8 @@ pub(super) fn emit_quanpin_at(
 ) {
     let mut syl_path: Vec<u16> = Vec::with_capacity(8);
     let mut syl_lens: Vec<u8> = Vec::with_capacity(8);
+    let is_t9 = ctx.resolved[i].is_key_group();
+    let edge_cap = if is_t9 { out.len() + 140 } else { usize::MAX };
     dfs_quanpin(
         ctx,
         i,
@@ -189,6 +196,7 @@ pub(super) fn emit_quanpin_at(
         0,
         0,
         0.0,
+        edge_cap,
         &mut syl_path,
         &mut syl_lens,
         ctx.lexicon.primary_trie(),
@@ -198,6 +206,7 @@ pub(super) fn emit_quanpin_at(
     if let Some(overlay) = ctx.lexicon.overlay_trie() {
         syl_path.clear();
         syl_lens.clear();
+        let overlay_cap = if is_t9 { out.len() + 40 } else { usize::MAX };
         dfs_quanpin(
             ctx,
             i,
@@ -207,6 +216,7 @@ pub(super) fn emit_quanpin_at(
             0,
             0,
             0.0,
+            overlay_cap,
             &mut syl_path,
             &mut syl_lens,
             overlay,
@@ -264,7 +274,7 @@ pub(super) fn emit_quanpin_at(
     }
 
     // Cross-syllable transposition for Quanpin words (e.g. `nhiao` / `niaho` -> `nihao` -> `你好`)
-    if ctx.config.typo.enabled {
+    if ctx.config.typo.enabled && !ctx.resolved[i].is_key_group() {
         add_quanpin_cross_transpositions(ctx, i, out);
     }
 }
@@ -312,7 +322,7 @@ pub(super) fn emit_non_trailing_single_initial(
     out: &mut Vec<LatticeEdge>,
 ) {
     let n = ctx.lower_chars.len();
-    if i + 1 >= n || ctx.is_sep[i] {
+    if i + 1 >= n || ctx.is_sep[i] || ctx.resolved[i].is_key_group() {
         return;
     }
     let ch = ctx.lower_chars[i];
@@ -387,6 +397,7 @@ pub fn collect_start_single_char_edges(
     let allow_fuzzy = config.typo.fuzzy_enabled;
 
     let mut raw_edges: Vec<LatticeEdge> = Vec::new();
+    let is_t9_start = resolved[0].is_key_group();
 
     // 1. Shuangpin single syllable at 0..syl_len (all homophones in lexicon!)
     if config.channels.is_enabled(ChannelKind::Shuangpin) && sp_decoder.is_active() && n >= 2 {
@@ -403,10 +414,14 @@ pub fn collect_start_single_char_edges(
 
         let tries = [Some(lexicon.primary_trie()), lexicon.overlay_trie()];
         for (syl_id, syl_len, pen, is_hard_typo) in sp_list {
+            if is_t9_start && is_hard_typo {
+                continue;
+            }
             for trie in tries.into_iter().flatten() {
                 if let Some(child_idx) = trie.child_of(0, syl_id) {
                     let wcnt = trie.word_count(child_idx);
-                    for wi in 0..wcnt {
+                    let wlimit = if is_t9_start { wcnt.min(16) } else { wcnt };
+                    for wi in 0..wlimit {
                         let entry = trie.word_at(child_idx, wi);
                         let tid = lm.get_id(entry.word);
                         let cids = chinese_char_ids(entry.word, char_lm);
@@ -446,10 +461,14 @@ pub fn collect_start_single_char_edges(
 
         let tries = [Some(lexicon.primary_trie()), lexicon.overlay_trie()];
         for (syl_id, syl_len, pen, is_hard_typo) in qp_list {
+            if is_t9_start && is_hard_typo {
+                continue;
+            }
             for trie in tries.into_iter().flatten() {
                 if let Some(child_idx) = trie.child_of(0, syl_id) {
                     let wcnt = trie.word_count(child_idx);
-                    for wi in 0..wcnt {
+                    let wlimit = if is_t9_start { wcnt.min(16) } else { wcnt };
+                    for wi in 0..wlimit {
                         let entry = trie.word_at(child_idx, wi);
                         let tid = lm.get_id(entry.word);
                         let cids = chinese_char_ids(entry.word, char_lm);
@@ -775,12 +794,17 @@ fn dfs_shuangpin(
     node_idx: u32,
     typos_used: usize,
     typo_score: f64,
+    edge_cap: usize,
     syl_path: &mut Vec<u16>,
     syl_lens: &mut Vec<u8>,
     trie: TrieView<'_>,
     sp_cands: &[Vec<(u16, usize, f64, bool)>],
     out: &mut Vec<LatticeEdge>,
 ) {
+    if out.len() >= edge_cap {
+        return;
+    }
+    let is_t9 = edge_cap != usize::MAX;
     let cap = if typos_used > 0 {
         if depth == 1 {
             4
@@ -788,7 +812,13 @@ fn dfs_shuangpin(
             5
         }
     } else if depth == 1 {
-        ctx.config.decoder.max_single_char_candidates
+        if is_t9 {
+            ctx.config.decoder.max_single_char_candidates.min(5)
+        } else {
+            ctx.config.decoder.max_single_char_candidates
+        }
+    } else if is_t9 {
+        ctx.config.decoder.max_word_candidates.min(5)
     } else {
         ctx.config.decoder.max_word_candidates
     };
@@ -830,7 +860,7 @@ fn dfs_shuangpin(
     // Trailing-initial Shuangpin word completion at the final incomplete key (`pos == n - 1`):
     // e.g. `wom` (`wo` + `m`) -> `我们`, `uih` (`shi` + `h`) -> `时候`, `nih` (`ni` + `h`) -> `你好`,
     // `lqu` (`liu` + `sh`) -> `流式`/`流失`, `jiqixtx` -> `机器学习`!
-    if depth >= 1 && typos_used == 0 && pos + 1 == n {
+    if depth >= 1 && typos_used == 0 && pos + 1 == n && !is_t9 {
         let tok = &ctx.resolved[pos];
         let span_has_exact_jianpin = ctx.config.channels.is_enabled(ChannelKind::Jianpin) && {
             let span_key: String = ctx.lower_chars[start..n].iter().collect();
@@ -977,12 +1007,15 @@ fn dfs_shuangpin(
         }
     }
 
-    if pos + 2 > n {
+    if pos + 2 > n || (is_t9 && depth >= 4) || out.len() >= edge_cap {
         return;
     }
 
     let max_typos = ctx.config.typo.max_word_typos;
     for &(syl_id, syl_len, pen, is_hard_typo) in &sp_cands[pos] {
+        if out.len() >= edge_cap {
+            break;
+        }
         if pos + syl_len > n {
             continue;
         }
@@ -1009,6 +1042,7 @@ fn dfs_shuangpin(
                 child_idx,
                 next_typos,
                 next_score,
+                edge_cap,
                 syl_path,
                 syl_lens,
                 trie,
@@ -1118,7 +1152,7 @@ fn dfs_dynamic_shuangpin(
         return;
     }
     // Trailing-initial completion for OOV hotwords (e.g. `vujxw` -> `朱佳伟` / `朱佳偉`)
-    if depth >= 1 && typos_used == 0 && pos + 1 == n {
+    if depth >= 1 && typos_used == 0 && pos + 1 == n && !ctx.resolved[pos].is_key_group() {
         let tok = &ctx.resolved[pos];
         for (ch, sp) in tok.soft_primary_keys().take(2) {
             if !ch.is_ascii_lowercase() || sp < -4.5 {
@@ -1581,12 +1615,17 @@ fn dfs_quanpin(
     typos_used: usize,
     abbr_used: usize,
     typo_score: f64,
+    edge_cap: usize,
     syl_path: &mut Vec<u16>,
     syl_lens: &mut Vec<u8>,
     trie: TrieView<'_>,
     qp_cands: &[Vec<(u16, usize, f64, bool)>],
     out: &mut Vec<LatticeEdge>,
 ) {
+    if out.len() >= edge_cap {
+        return;
+    }
+    let is_t9 = edge_cap != usize::MAX;
     let cap = if typos_used > 0 || abbr_used > 0 {
         if depth == 1 {
             3
@@ -1594,7 +1633,13 @@ fn dfs_quanpin(
             5
         }
     } else if depth == 1 {
-        ctx.config.decoder.max_single_char_candidates
+        if is_t9 {
+            ctx.config.decoder.max_single_char_candidates.min(6)
+        } else {
+            ctx.config.decoder.max_single_char_candidates
+        }
+    } else if is_t9 {
+        ctx.config.decoder.max_word_candidates.min(5)
     } else {
         ctx.config.decoder.max_word_candidates
     };
@@ -1623,12 +1668,15 @@ fn dfs_quanpin(
             pos += 1;
         }
     }
-    if pos >= n {
+    if pos >= n || (is_t9 && depth >= 4) || out.len() >= edge_cap {
         return;
     }
 
     let max_typos = ctx.config.typo.max_word_typos;
     for &(syl_id, syl_len, pen, is_hard_typo) in &qp_cands[pos] {
+        if out.len() >= edge_cap {
+            break;
+        }
         let next_typos = if is_hard_typo {
             typos_used + 1
         } else {
@@ -1657,6 +1705,7 @@ fn dfs_quanpin(
                 next_typos,
                 abbr_used,
                 next_score,
+                edge_cap,
                 syl_path,
                 syl_lens,
                 trie,
@@ -1674,6 +1723,7 @@ fn dfs_quanpin(
     let sp_active =
         ctx.config.channels.is_enabled(ChannelKind::Shuangpin) && ctx.sp_decoder.is_active();
     if !sp_active
+        && !is_t9
         && depth < 6
         && typos_used == 0
         && abbr_used == 0
@@ -1704,6 +1754,7 @@ fn dfs_quanpin(
                             0,
                             abbr_used + 1,
                             next_score,
+                            edge_cap,
                             syl_path,
                             syl_lens,
                             trie,

@@ -15,7 +15,7 @@ pub use self::text::{
     is_cjk_char, is_code_compound_char, is_code_connector, is_context_space, segment_context_words,
 };
 
-use self::text::{is_common_stop_char, norm_ngram_char, punct_counterpart};
+use self::text::{norm_ngram_char, punct_counterpart};
 
 /// Configuration for Phase-2 Context-Aware Decoding (left/right surrounding text,
 /// explicit frontend hotwords, and ultra-long document/page context indexing).
@@ -192,6 +192,9 @@ pub struct ContextIndex {
     /// Rare/specific Chinese characters appearing in hotwords or repeated in page text
     /// (ensures OOV name characters like `辑` in `罗辑` are never truncated from the Lattice)
     pub protected_chars: HashSet<char>,
+    /// Data-driven high-frequency CJK characters copied from `Lexicon` (for stop-char gating
+    /// in `page_char_ngram_boost` without hardcoded character lists).
+    pub stop_chars: HashSet<char>,
     /// Dynamic SyllableTrie for Chinese hotwords & OOV/Traditional/spaced page phrases
     /// so OOV names & multi-char phrases become first-class multi-char Lattice edges.
     pub zh_trie: SyllableTrie,
@@ -242,6 +245,7 @@ impl ContextIndex {
         self.page_char_bigrams.clear();
         self.page_char_trigrams.clear();
         self.protected_chars.clear();
+        self.stop_chars.clear();
         self.zh_trie = SyllableTrie::default();
         self.zh_jianpin.clear();
         self.max_zh_jianpin_len = 0;
@@ -263,6 +267,7 @@ impl ContextIndex {
         if !cfg.enabled {
             return idx;
         }
+        idx.stop_chars = lexicon.high_freq_chars().clone();
         if !page_text.is_empty() {
             idx.ingest_document(page_text, lexicon, cfg);
         }
@@ -365,12 +370,12 @@ impl ContextIndex {
 
         if p1 != '\0' {
             if is_symbol {
-                if !is_common_stop_char(p1) {
+                if !self.stop_chars.contains(&p1) {
                     if let Some(&cnt) = self.page_char_bigrams.get(&(p1, c)) {
                         return (1.6 + 0.2 * (cnt as f64).ln()).min(2.4);
                     }
                 }
-            } else if !is_common_stop_char(p1) && !is_common_stop_char(c) {
+            } else if !self.stop_chars.contains(&p1) && !self.stop_chars.contains(&c) {
                 if let Some(&cnt) = self.page_char_bigrams.get(&(p1, c)) {
                     return (0.75 + 0.12 * (cnt as f64).ln()).min(1.1);
                 }
@@ -431,8 +436,28 @@ impl ContextIndex {
         for &ch in &overlay.protected_chars {
             out.protected_chars.insert(ch);
         }
+        for &ch in &overlay.stop_chars {
+            out.stop_chars.insert(ch);
+        }
         for (syls, phrase, add_jp) in &overlay.dynamic_zh_entries {
             out.insert_dynamic_zh_path(syls, phrase, *add_jp);
+        }
+        for (jp, words) in &overlay.zh_jianpin {
+            if jp.len() > out.max_zh_jianpin_len {
+                out.max_zh_jianpin_len = jp.len();
+            }
+            let list = out.zh_jianpin.entry(jp.clone()).or_default();
+            for w in words {
+                if !list.iter().any(|existing| existing == w) {
+                    list.push(w.clone());
+                }
+            }
+            list.sort_by(|a, b| {
+                let ba = out.zh_boost.get(a).copied().unwrap_or(0.0);
+                let bb = out.zh_boost.get(b).copied().unwrap_or(0.0);
+                bb.total_cmp(&ba)
+            });
+            list.truncate(12);
         }
         for mp in &overlay.mixed_phrases {
             if let Some(existing) = out

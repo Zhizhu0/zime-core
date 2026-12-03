@@ -395,7 +395,29 @@ pub fn build_lattice_from_tokens_at(
             other_channels::emit_raw_fallback_at(&ctx, i, &mut local_edges);
         }
 
-        *slot = dedup_edges(local_edges);
+        let mut deduped = dedup_edges(local_edges);
+        if resolved[i].is_key_group() && deduped.len() > 160 {
+            // Keep T9 beam search strictly bounded by retaining the longest & highest-prior
+            // edges per start position while always keeping Raw/Symbol/Number fallbacks.
+            deduped.sort_by(|a, b| {
+                let pa = matches!(
+                    a.channel,
+                    ChannelKind::Raw | ChannelKind::Symbol | ChannelKind::Number
+                );
+                let pb = matches!(
+                    b.channel,
+                    ChannelKind::Raw | ChannelKind::Symbol | ChannelKind::Number
+                );
+                pb.cmp(&pa)
+                    .then_with(|| (b.end - b.start).cmp(&(a.end - a.start)))
+                    .then_with(|| {
+                        (b.typo_score + b.lex_log_prob + b.reading_log_prob)
+                            .total_cmp(&(a.typo_score + a.lex_log_prob + a.reading_log_prob))
+                    })
+            });
+            deduped.truncate(160);
+        }
+        *slot = deduped;
     }
 
     Lattice {

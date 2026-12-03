@@ -1,6 +1,6 @@
 use crate::mmap::{align_up, stable_hash_bytes, MmapFile};
 use crate::pinyin::{id_to_syllable, syllable_count, syllable_initial_char, syllable_to_id};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -934,6 +934,9 @@ pub struct Lexicon {
     pub en_typo_buckets: HashMap<(u8, u8, u8), Vec<u32>>,
     /// Reverse char -> top pinyin syllable IDs (empty in mmap mode; served from `static_mmap`)
     pub char_to_syllables: HashMap<char, Vec<u16>>,
+    /// Data-driven top high-frequency single CJK characters derived from loaded dictionary frequencies
+    /// (used for IDF/stop-character filtering in context indexing without hardcoding character lists).
+    high_freq_chars: HashSet<char>,
     pub max_jianpin_len: usize,
     pub max_en_len: usize,
     pub jianpin_min_freq: u64,
@@ -960,6 +963,7 @@ impl Default for Lexicon {
             en_typo_keys: Vec::new(),
             en_typo_buckets: HashMap::new(),
             char_to_syllables: HashMap::new(),
+            high_freq_chars: HashSet::new(),
             max_jianpin_len: 0,
             max_en_len: 0,
             jianpin_min_freq: 3000,
@@ -1085,10 +1089,12 @@ impl Lexicon {
             base_en_words: HashMap::new(),
             base_max_en_len: 0,
             char_to_syllables: HashMap::new(),
+            high_freq_chars: HashSet::new(),
             max_en_len: 0,
             en_typo_keys: Vec::new(),
             en_typo_buckets: HashMap::new(),
         };
+        lex.rebuild_high_freq_chars();
 
         for path in en_paths {
             let content = fs::read_to_string(path)
@@ -1110,6 +1116,49 @@ impl Lexicon {
         lex.parse_en_dict(en_tsv, false);
         lex.finalize();
         lex
+    }
+
+    #[inline]
+    pub fn is_high_freq_stop_char(&self, ch: char) -> bool {
+        self.high_freq_chars.contains(&ch)
+    }
+
+    #[inline]
+    pub fn high_freq_chars(&self) -> &HashSet<char> {
+        &self.high_freq_chars
+    }
+
+    /// Derive the top high-frequency single CJK characters purely from loaded lexicon frequencies.
+    fn rebuild_high_freq_chars(&mut self) {
+        let mut char_freq: HashMap<char, u64> = HashMap::new();
+        let trie = self.primary_trie();
+        let syl_count = crate::pinyin::syllable_count() as u16;
+        for syl_id in 0..syl_count {
+            if let Some(node_idx) = trie.child_of(0, syl_id) {
+                let wcnt = trie.word_count(node_idx);
+                for wi in 0..wcnt {
+                    let entry = trie.word_at(node_idx, wi);
+                    let mut it = entry.word.chars();
+                    if let (Some(ch), None) = (it.next(), it.next()) {
+                        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                            *char_freq.entry(ch).or_insert(0) += entry.freq;
+                        }
+                    }
+                }
+            }
+        }
+        self.high_freq_chars.clear();
+        // Only derive stop-characters when a meaningful dictionary is loaded
+        if char_freq.len() < 100 {
+            return;
+        }
+        let mut ranked: Vec<(char, u64)> = char_freq.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Top ~1.2% highest-frequency single characters (up to 100 for full dictionaries, 50 for small ones)
+        let take_n = if ranked.len() >= 2000 { 100 } else { 50 };
+        for (ch, _) in ranked.into_iter().take(take_n) {
+            self.high_freq_chars.insert(ch);
+        }
     }
 
     #[inline]
@@ -1608,6 +1657,7 @@ impl Lexicon {
             sort_cap_normalize(list, 16);
         }
 
+        self.rebuild_high_freq_chars();
         self.finalize_en_words();
     }
 

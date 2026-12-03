@@ -1552,11 +1552,17 @@ fn score_terminal_nodes(
                         .and_then(|v| v.get(node.edge_idx as usize))
                         .map(|e| e.text.chars().count())
                         .unwrap_or(0);
-                    let is_clause_end = last_edge_chars >= 3
-                        || matches!(
-                            node.last_char,
-                            '了' | '吗' | '呢' | '吧' | '啊' | '呀' | '啦' | '嘛' | '哦' | '哈'
-                        );
+                    // Data-driven clause-end check: either a 3+ char phrase/clause, or a final
+                    // character whose unigram-conditioned `<EOS>` probability in `char_lm`
+                    // significantly exceeds the global `<EOS>` prior (`P(<EOS> | cprev1) > 3.5 * P(<EOS>)`),
+                    // empirically identifying sentence-final particles without hardcoding characters.
+                    let is_final_particle = dctx.use_char_lm
+                        && dctx
+                            .char_lm
+                            .unwrap()
+                            .log_prob_id_with_uni(ceos, ceos_char_uni, 0, node.cprev1)
+                            > (3.5 * ceos_char_uni).max(1e-12).ln();
+                    let is_clause_end = last_edge_chars >= 3 || is_final_particle;
                     if prev_uni < 500.0 {
                         let shrink = ((500.0 - prev_uni) / 350.0).clamp(0.0, 1.0);
                         let eff_w = (1.0 - shrink) * word_eos + shrink * neutral_word_eos;

@@ -429,6 +429,16 @@ impl ResolvedToken {
             .copied()
             .filter(move |&(_, lp)| (lp - best) >= HARD_TYPO_DELTA_LP)
     }
+
+    /// True if this token originated from a multi-character key group (such as T9 9-key numpad),
+    /// where multiple equally-weighted candidate characters share one physical/touch key.
+    #[inline]
+    pub fn is_key_group(&self) -> bool {
+        self.is_soft
+            && self.soft_keys.len() >= 2
+            && self.soft_keys[0].1 >= -1e-6
+            && self.soft_keys[1].1 >= -0.06
+    }
 }
 
 impl InputToken {
@@ -699,6 +709,29 @@ impl InputToken {
             InputToken::TouchPoint { x, y, .. } => {
                 let mut soft_keys = self.to_soft_keys(layout, cfg);
                 let primary = soft_keys.first().map(|&(k, _)| k).unwrap_or('?');
+                let lower_primary = primary.to_ascii_lowercase();
+                if let Some(group) = cfg.key_groups.get(&lower_primary) {
+                    if !group.is_empty() {
+                        let mut expanded: Vec<(char, f64)> = Vec::with_capacity(group.len() + 1);
+                        for &ch in group {
+                            let c = ch.to_ascii_lowercase();
+                            if !expanded.iter().any(|&(existing, _)| existing == c) {
+                                expanded.push((c, 0.0));
+                            }
+                        }
+                        if !expanded.iter().any(|&(existing, _)| existing == lower_primary) {
+                            expanded.push((lower_primary, -0.05));
+                        }
+                        let grp_primary = expanded.first().map(|&(c, _)| c).unwrap_or(lower_primary);
+                        return ResolvedToken {
+                            raw_label: lower_primary.to_string(),
+                            primary_char: grp_primary,
+                            display_char: primary,
+                            is_soft: true,
+                            soft_keys: expanded,
+                        };
+                    }
+                }
                 let base_lp = soft_keys.first().map(|&(_, lp)| lp).unwrap_or(0.0);
                 append_layout_neighbors(&mut soft_keys, primary, base_lp);
                 ResolvedToken {

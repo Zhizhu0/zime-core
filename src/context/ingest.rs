@@ -1,8 +1,8 @@
 use super::text::{
     compile_mixed_phrase, en_doc_len_scale, en_hotword_len_scale, is_cjk_char,
-    is_code_compound_char, is_code_connector, is_common_stop_char, is_context_space,
-    is_en_stopword, is_opt_mixed_symbol, is_title_en_word, norm_ngram_char, normalize_ascii_key,
-    record_en_token, split_camel_case, upsert_surface_variant,
+    is_code_compound_char, is_code_connector, is_context_space, is_en_stopword,
+    is_opt_mixed_symbol, is_title_en_word, norm_ngram_char, normalize_ascii_key, record_en_token,
+    split_camel_case, upsert_surface_variant,
 };
 use super::{ContextConfig, ContextIndex};
 use crate::lexicon::Lexicon;
@@ -241,6 +241,43 @@ impl ContextIndex {
         }
     }
 
+    /// Index only the Jianpin abbreviation(s) of a 2..=6 char Chinese phrase into `self.zh_jianpin`,
+    /// ordered by descending `self.zh_boost`. Used for dictionary-matched context words whose static
+    /// frequency is below `jianpin_min_freq` or truncated from static `jianpin_map` buckets.
+    pub(super) fn index_zh_jianpin_only(&mut self, surface_phrase: &str, lexicon: &Lexicon) {
+        let compact: String = surface_phrase
+            .chars()
+            .filter(|c| !is_context_space(*c))
+            .collect();
+        let char_len = compact.chars().count();
+        if !(2..=6).contains(&char_len) {
+            return;
+        }
+        let simp = t2s::to_simplified(&compact);
+        let paths = lexicon.phrase_to_syllable_paths(&simp, 4);
+        let boost_map = &self.zh_boost;
+        for syl_path in paths {
+            if syl_path.len() < 2 || syl_path.len() > 6 {
+                continue;
+            }
+            if let Some(jp) = Lexicon::syllable_path_jianpin(&syl_path) {
+                if jp.len() > self.max_zh_jianpin_len {
+                    self.max_zh_jianpin_len = jp.len();
+                }
+                let list = self.zh_jianpin.entry(jp).or_default();
+                if !list.iter().any(|w| w == surface_phrase) {
+                    list.push(surface_phrase.to_string());
+                    list.sort_by(|a, b| {
+                        let ba = boost_map.get(a).copied().unwrap_or(0.0);
+                        let bb = boost_map.get(b).copied().unwrap_or(0.0);
+                        bb.total_cmp(&ba)
+                    });
+                    list.truncate(12);
+                }
+            }
+        }
+    }
+
     pub(super) fn insert_dynamic_zh_path(
         &mut self,
         syl_path: &[u16],
@@ -258,9 +295,16 @@ impl ContextIndex {
                 if jp.len() > self.max_zh_jianpin_len {
                     self.max_zh_jianpin_len = jp.len();
                 }
+                let boost_map = &self.zh_boost;
                 let list = self.zh_jianpin.entry(jp).or_default();
                 if !list.iter().any(|w| w == phrase) {
                     list.push(phrase.to_string());
+                    list.sort_by(|a, b| {
+                        let ba = boost_map.get(a).copied().unwrap_or(0.0);
+                        let bb = boost_map.get(b).copied().unwrap_or(0.0);
+                        bb.total_cmp(&ba)
+                    });
+                    list.truncate(12);
                 }
             }
         }
@@ -456,7 +500,7 @@ impl ContextIndex {
 
                         let simp_chars: Vec<char> = simp_str.chars().collect();
                         for &c in &simp_chars {
-                            if !is_common_stop_char(c) {
+                            if !lexicon.is_high_freq_stop_char(c) {
                                 self.protected_chars.insert(c);
                             }
                         }
@@ -610,13 +654,17 @@ impl ContextIndex {
             zh_vec.truncate(cap);
         }
         for (word, cnt) in zh_vec {
+            let char_len = word.chars().count();
             let tf_mult = (1.0 + 0.35 * (cnt as f64).ln()).min(2.6);
-            let len_mult = if word.chars().count() >= 3 { 1.15 } else { 1.0 };
+            let len_mult = if char_len >= 3 { 1.15 } else { 1.0 };
             let boost = (cfg.doc_word_boost * tf_mult * len_mult).min(cfg.max_boost_per_edge);
             self.zh_boost
-                .entry(word)
+                .entry(word.clone())
                 .and_modify(|v| *v = v.max(boost))
                 .or_insert(boost);
+            if (2..=6).contains(&char_len) {
+                self.index_zh_jianpin_only(&word, lexicon);
+            }
         }
 
         // Retain top-TF English / code tokens while preserving distinct case variants
@@ -708,9 +756,9 @@ impl ContextIndex {
                 .entry(phrase.clone())
                 .and_modify(|v| *v = v.max(boost))
                 .or_insert(boost);
-            self.index_dynamic_zh_phrase(&phrase, lexicon, false);
+            self.index_dynamic_zh_phrase(&phrase, lexicon, true);
             if (3..=6).contains(&char_len) && !phrase.chars().any(is_context_space) {
-                self.index_oov_subwords(&phrase, boost, lexicon, cfg, false);
+                self.index_oov_subwords(&phrase, boost, lexicon, cfg, true);
             }
         }
 
@@ -722,7 +770,7 @@ impl ContextIndex {
                 trad_vec.truncate(512);
             }
             for (phrase, _) in trad_vec {
-                self.index_dynamic_zh_phrase(&phrase, lexicon, false);
+                self.index_dynamic_zh_phrase(&phrase, lexicon, true);
             }
         }
 
@@ -743,7 +791,7 @@ impl ContextIndex {
                     .entry(phrase.clone())
                     .and_modify(|v| *v = v.max(boost))
                     .or_insert(boost);
-                self.index_dynamic_zh_phrase(&phrase, lexicon, false);
+                self.index_dynamic_zh_phrase(&phrase, lexicon, true);
             }
         }
 
@@ -820,8 +868,8 @@ impl ContextIndex {
             let mut sc = sub_simp.chars();
             let first = sc.next().unwrap_or('\0');
             let last = sc.last().unwrap_or(first);
-            if is_common_stop_char(first)
-                || is_common_stop_char(last)
+            if lexicon.is_high_freq_stop_char(first)
+                || lexicon.is_high_freq_stop_char(last)
                 || lexicon.contains_zh_word(&sub_simp)
             {
                 continue;
@@ -834,8 +882,8 @@ impl ContextIndex {
         }
     }
 
-    /// Fast O(len) check: returns true if `left_context` introduces any non-stop CJK char
-    /// not yet protected in `self`, or any 2..=6 char OOV CJK run not yet indexed in `self`.
+    /// Fast O(len) check: returns true if `left_context` introduces any unindexed CJK term/char,
+    /// English word, or compound code token not yet present in `self`.
     pub fn needs_left_context_overlay(
         &self,
         left_context: &str,
@@ -854,7 +902,8 @@ impl ContextIndex {
                 let rs = i;
                 while i < tail.len() && is_cjk_char(tail[i]) {
                     let simp = t2s::to_simplified_char(tail[i]);
-                    if !is_common_stop_char(simp) && !self.protected_chars.contains(&simp) {
+                    if !lexicon.is_high_freq_stop_char(simp) && !self.protected_chars.contains(&simp)
+                    {
                         return true;
                     }
                     i += 1;
@@ -862,9 +911,78 @@ impl ContextIndex {
                 let run_len = i - rs;
                 if (2..=6).contains(&run_len) {
                     let run_str: String = tail[rs..i].iter().collect();
-                    let simp = t2s::to_simplified(&run_str);
-                    if !lexicon.contains_zh_word(&simp) && !self.zh_boost.contains_key(&run_str) {
+                    if !self.zh_boost.contains_key(&run_str) {
                         return true;
+                    }
+                } else if run_len > 6 {
+                    // Check if any 2..=6 dictionary word in the run is missing from `zh_boost`
+                    let mut simp_buf = String::with_capacity(24);
+                    for s in rs..i {
+                        simp_buf.clear();
+                        simp_buf.push(t2s::to_simplified_char(tail[s]));
+                        let max_l = (i - s).min(6);
+                        for len in 2..=max_l {
+                            simp_buf.push(t2s::to_simplified_char(tail[s + len - 1]));
+                            if lexicon.contains_zh_word(&simp_buf)
+                                && !self.zh_boost.contains_key(&simp_buf)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else if tail[i].is_ascii_alphabetic() {
+                let rs = i;
+                let mut has_connector = false;
+                while i < tail.len() && is_code_compound_char(tail[i]) {
+                    if is_code_connector(tail[i]) {
+                        has_connector = true;
+                    }
+                    i += 1;
+                }
+                let raw: String = tail[rs..i].iter().collect();
+                let trimmed = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                if trimmed.len() >= 2 {
+                    if has_connector && trimmed.len() >= 3 {
+                        let lower_comp = trimmed.to_ascii_lowercase();
+                        if !self.literal_tokens.contains_key(&lower_comp) {
+                            return true;
+                        }
+                    }
+                    // Check each alphabetic sub-token (and camelCase subwords)
+                    let mut k = 0usize;
+                    let bytes = trimmed.as_bytes();
+                    while k < bytes.len() {
+                        if bytes[k].is_ascii_alphabetic() {
+                            let ws = k;
+                            while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                                k += 1;
+                            }
+                            let word = &trimmed[ws..k];
+                            let lower = word.to_ascii_lowercase();
+                            if en_doc_len_scale(&lower, word).is_some() {
+                                let has_surface = self
+                                    .en_boost
+                                    .get(&lower)
+                                    .map(|vs| vs.iter().any(|(s, _)| s == word))
+                                    .unwrap_or(false);
+                                if !has_surface {
+                                    return true;
+                                }
+                            }
+                            for sub in split_camel_case(word) {
+                                if sub.len() >= 2 && sub.len() < word.len() {
+                                    let sub_lower = sub.to_ascii_lowercase();
+                                    if en_doc_len_scale(&sub_lower, &sub).is_some()
+                                        && !self.en_boost.contains_key(&sub_lower)
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        } else {
+                            k += 1;
+                        }
                     }
                 }
             } else {
@@ -1045,12 +1163,12 @@ fn scan_doc_counts(chars: &[char], lexicon: &Lexicon) -> DocCounts {
             let mut covered_by_dict = vec![false; rlen];
             for s in 0..rlen {
                 let c0 = simp_run[s];
-                if !is_common_stop_char(c0) {
+                if !lexicon.is_high_freq_stop_char(c0) {
                     *counts.cjk_char_counts.entry(c0).or_insert(0) += 1;
                 }
                 if s + 1 < rlen {
                     let c1 = simp_run[s + 1];
-                    if !is_common_stop_char(c0) && !is_common_stop_char(c1) {
+                    if !lexicon.is_high_freq_stop_char(c0) && !lexicon.is_high_freq_stop_char(c1) {
                         *counts.bigram_counts.entry((c0, c1)).or_insert(0) += 1;
                     }
                 }
@@ -1089,8 +1207,8 @@ fn scan_doc_counts(chars: &[char], lexicon: &Lexicon) -> DocCounts {
                             }
                         }
                     } else if len <= 3
-                        && !is_common_stop_char(c0)
-                        && !is_common_stop_char(last_simp)
+                        && !lexicon.is_high_freq_stop_char(c0)
+                        && !lexicon.is_high_freq_stop_char(last_simp)
                         && counts.oov_sub_counts.len() < 16_384
                     {
                         if let Some(cnt) = counts.oov_sub_counts.get_mut(surface) {
@@ -1108,12 +1226,15 @@ fn scan_doc_counts(chars: &[char], lexicon: &Lexicon) -> DocCounts {
             if rlen >= 2 && counts.oov_run_counts.len() < 1024 {
                 let mut u = 0usize;
                 while u < rlen {
-                    if covered_by_dict[u] || is_common_stop_char(simp_run[u]) {
+                    if covered_by_dict[u] || lexicon.is_high_freq_stop_char(simp_run[u]) {
                         u += 1;
                         continue;
                     }
                     let u_start = u;
-                    while u < rlen && !covered_by_dict[u] && !is_common_stop_char(simp_run[u]) {
+                    while u < rlen
+                        && !covered_by_dict[u]
+                        && !lexicon.is_high_freq_stop_char(simp_run[u])
+                    {
                         u += 1;
                     }
                     let u_len = u - u_start;
