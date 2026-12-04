@@ -4,8 +4,6 @@ use crate::emoji::EmojiConfig;
 use crate::input::SpatialConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -710,18 +708,12 @@ impl EngineConfig {
         }
     }
 
-    pub fn from_file(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("无法读取配置文件 {}: {}", path.display(), e))?;
-        serde_json::from_str(&content)
-            .map_err(|e| format!("解析配置文件 {} 失败: {}", path.display(), e))
+    pub fn from_json_str(content: &str) -> Result<Self, String> {
+        serde_json::from_str(content).map_err(|e| format!("解析配置 JSON 失败: {}", e))
     }
 
-    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        let content = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("序列化配置失败: {}", e))?;
-        fs::write(path, content)
-            .map_err(|e| format!("写入配置文件 {} 失败: {}", path.display(), e))
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {}", e))
     }
 
     pub fn active_shuangpin(&self) -> ShuangpinScheme {

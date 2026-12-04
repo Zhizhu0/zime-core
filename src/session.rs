@@ -1,5 +1,5 @@
 use crate::decoder::{Candidate, DecoderHistory, SegmentDetail};
-use crate::engine::{ContextHint, ZimeEngine};
+use crate::engine::{ContextHint, DecodeResources, ZimeEngine};
 use crate::input::InputToken;
 
 /// Outcome of selecting a candidate during an incremental IME composition session.
@@ -13,22 +13,19 @@ pub enum SelectOutcome {
         committed_so_far: String,
         remaining_tokens: usize,
     },
-    /// Selected candidate consumed the rest of the buffer. The full assembled sequence has
-    /// been recorded into the engine's personalized time-decaying LM.
+    /// Selected candidate consumed the rest of the buffer.
+    /// Caller (e.g. `zime-runtime`) is responsible for updating user dictionaries / profiles.
     Finished {
         final_text: String,
         segments: Vec<SegmentDetail>,
+        from_partial_selection: bool,
     },
     /// Candidate index was out of range.
     InvalidIndex,
 }
 
-/// Stateful incremental IME composition session supporting:
-/// - Full-sentence + prefix-word + exhaustive single-character candidate listing
-/// - Partial selection / single-char commit with automatic left-context carry-over
-/// - Candidate pagination (for rare single-char homophones)
-/// - Pure single-character filter mode toggle
-/// - Undo (Backspace reverts the last partial selection before deleting raw keys)
+/// Stateful incremental IME composition session taking strictly read-only `&ZimeEngine`
+/// and `&DecodeResources`.
 #[derive(Debug, Clone)]
 pub struct CompositionSession {
     tokens: Vec<InputToken>,
@@ -74,6 +71,10 @@ impl CompositionSession {
 
     pub fn set_context(&mut self, context: ContextHint) {
         self.context = context;
+    }
+
+    pub fn context(&self) -> &ContextHint {
+        &self.context
     }
 
     pub fn is_active(&self) -> bool {
@@ -210,7 +211,6 @@ impl CompositionSession {
         }
     }
 
-    /// Return candidates on the current page along with their 1-based page slot (1..=page_size).
     pub fn current_page_candidates(&self) -> &[Candidate] {
         if self.candidates.is_empty() {
             return &[];
@@ -233,51 +233,67 @@ impl CompositionSession {
         self.single_char_only = false;
     }
 
-    /// Start a brand new composition from a plain or `@(x,y)` mixed string.
     pub fn start_mixed(
         &mut self,
         input: &str,
         engine: &ZimeEngine,
+        res: &DecodeResources<'_>,
     ) -> Result<&[Candidate], String> {
         let tokens = if input.contains("@(") {
             InputToken::parse_mixed(input)?
         } else {
             InputToken::from_text(input)
         };
-        self.start_tokens(tokens, engine);
+        self.start_tokens(tokens, engine, res);
         Ok(&self.candidates)
     }
 
-    /// Start a brand new composition from a token slice.
-    pub fn start_tokens(&mut self, tokens: Vec<InputToken>, engine: &ZimeEngine) {
+    pub fn start_tokens(
+        &mut self,
+        tokens: Vec<InputToken>,
+        engine: &ZimeEngine,
+        res: &DecodeResources<'_>,
+    ) {
         self.tokens = tokens;
         self.cursor = 0;
         self.committed_segments.clear();
         self.undo_stack.clear();
         self.page = 0;
         self.single_char_only = false;
-        self.refresh(engine);
+        self.refresh(engine, res);
     }
 
-    /// Append additional tokens to the active composition and re-decode.
-    pub fn append_tokens(&mut self, more: &[InputToken], engine: &ZimeEngine) {
+    pub fn append_tokens(
+        &mut self,
+        more: &[InputToken],
+        engine: &ZimeEngine,
+        res: &DecodeResources<'_>,
+    ) {
         self.tokens.extend_from_slice(more);
         self.page = 0;
-        self.refresh(engine);
+        self.refresh(engine, res);
     }
 
-    /// Toggle pure single-character candidate view and refresh.
-    pub fn toggle_single_char_only(&mut self, engine: &ZimeEngine) -> bool {
+    pub fn toggle_single_char_only(
+        &mut self,
+        engine: &ZimeEngine,
+        res: &DecodeResources<'_>,
+    ) -> bool {
         self.single_char_only = !self.single_char_only;
         self.page = 0;
-        self.refresh(engine);
+        self.refresh(engine, res);
         self.single_char_only
     }
 
-    pub fn set_single_char_only(&mut self, on: bool, engine: &ZimeEngine) {
+    pub fn set_single_char_only(
+        &mut self,
+        on: bool,
+        engine: &ZimeEngine,
+        res: &DecodeResources<'_>,
+    ) {
         self.single_char_only = on;
         self.page = 0;
-        self.refresh(engine);
+        self.refresh(engine, res);
     }
 
     pub fn next_page(&mut self) -> bool {
@@ -299,20 +315,17 @@ impl CompositionSession {
         }
     }
 
-    /// Backspace / Undo:
-    /// - If the user has partially committed segments, undo the last partial selection.
-    /// - Otherwise pop the last raw input token.
-    pub fn backspace(&mut self, engine: &ZimeEngine) -> bool {
+    pub fn backspace(&mut self, engine: &ZimeEngine, res: &DecodeResources<'_>) -> bool {
         if let Some((prev_cursor, prev_seg_len)) = self.undo_stack.pop() {
             self.cursor = prev_cursor;
             self.committed_segments.truncate(prev_seg_len);
             self.page = 0;
-            self.refresh(engine);
+            self.refresh(engine, res);
             true
         } else if !self.tokens.is_empty() {
             self.tokens.pop();
             self.page = 0;
-            self.refresh(engine);
+            self.refresh(engine, res);
             true
         } else {
             false
@@ -320,16 +333,26 @@ impl CompositionSession {
     }
 
     /// Select candidate by 1-based slot on the CURRENT page (e.g. pressing keys `1`..`9`).
-    pub fn select_on_page(&mut self, slot_1based: usize, engine: &mut ZimeEngine) -> SelectOutcome {
+    pub fn select_on_page(
+        &mut self,
+        slot_1based: usize,
+        engine: &ZimeEngine,
+        res: &DecodeResources<'_>,
+    ) -> SelectOutcome {
         if slot_1based == 0 || slot_1based > self.page_size {
             return SelectOutcome::InvalidIndex;
         }
         let global_idx = self.page * self.page_size + (slot_1based - 1);
-        self.select_global(global_idx, engine)
+        self.select_global(global_idx, engine, res)
     }
 
     /// Select candidate by 0-based index in `all_candidates()`.
-    pub fn select_global(&mut self, global_idx: usize, engine: &mut ZimeEngine) -> SelectOutcome {
+    pub fn select_global(
+        &mut self,
+        global_idx: usize,
+        engine: &ZimeEngine,
+        res: &DecodeResources<'_>,
+    ) -> SelectOutcome {
         let cand = match self.candidates.get(global_idx) {
             Some(c) => c.clone(),
             None => return SelectOutcome::InvalidIndex,
@@ -340,27 +363,23 @@ impl CompositionSession {
 
         self.undo_stack
             .push((self.cursor, self.committed_segments.len()));
-        self.committed_segments.extend(cand.segments.iter().cloned());
+        self.committed_segments
+            .extend(cand.segments.iter().cloned());
         self.cursor = (self.cursor + cand.consumed_len).min(self.tokens.len());
         self.page = 0;
 
         if self.cursor >= self.tokens.len() {
             let final_segments = self.committed_segments.clone();
             let final_text: String = final_segments.iter().map(|s| s.text.as_str()).collect();
-            let from_partial = self.undo_stack.len() >= 2;
-            let left_opt = if !self.context.left_context.is_empty() {
-                Some(self.context.left_context.as_str())
-            } else {
-                None
-            };
-            engine.commit_segments_with_left_context(&final_segments, left_opt, from_partial);
+            let from_partial_selection = self.undo_stack.len() >= 2;
             self.clear();
             SelectOutcome::Finished {
                 final_text,
                 segments: final_segments,
+                from_partial_selection,
             }
         } else {
-            self.refresh(engine);
+            self.refresh(engine, res);
             SelectOutcome::Partial {
                 selected_text: cand.text,
                 committed_so_far: self.committed_text(),
@@ -370,19 +389,14 @@ impl CompositionSession {
     }
 
     /// Re-decode the remaining uncommitted slice conditioned on committed prefix (or `context.left_context`).
-    pub fn refresh(&mut self, engine: &ZimeEngine) {
+    pub fn refresh(&mut self, engine: &ZimeEngine, res: &DecodeResources<'_>) {
         if self.cursor >= self.tokens.len() {
             self.candidates.clear();
             self.page = 0;
             return;
         }
 
-        let eff_left = if !self.context.left_context.is_empty() {
-            self.context.left_context.as_str()
-        } else {
-            engine.left_context()
-        };
-        let base_history = engine.build_left_history(eff_left);
+        let base_history = engine.build_left_history(&self.context.left_context);
         let history = if !self.committed_segments.is_empty() {
             DecoderHistory::from_segments_with_base(&self.committed_segments, Some(&base_history))
         } else {
@@ -396,6 +410,7 @@ impl CompositionSession {
                 &self.context,
                 &history,
                 256,
+                res,
             );
         } else {
             let full_limit = match remaining.len() {
@@ -410,6 +425,7 @@ impl CompositionSession {
                 &history,
                 full_limit,
                 256,
+                res,
             );
         }
         self.clamp_page();

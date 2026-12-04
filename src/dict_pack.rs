@@ -8,8 +8,6 @@ use crate::pinyin::{id_to_syllable, syllable_initial_char, syllable_to_id};
 use crate::t2s;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
 
 fn default_true() -> bool {
     true
@@ -24,7 +22,7 @@ fn default_max_pack_boost() -> f64 {
 }
 
 /// Configuration for a single external dictionary / hotword pack.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictPackEntryConfig {
     /// Unique identifier for this dictionary pack (e.g. `"medical"`, `"dev"`, `"trending"`).
     pub id: String,
@@ -100,7 +98,7 @@ struct NormalizedPackEntry {
 #[derive(Debug, Clone)]
 struct LoadedDictPack {
     id: String,
-    path: Option<PathBuf>,
+    source_path: Option<String>,
     enabled: bool,
     boost: f64,
     entries: Vec<NormalizedPackEntry>,
@@ -275,7 +273,7 @@ impl DictPackManager {
             .iter()
             .map(|p| DictPackStats {
                 id: p.id.clone(),
-                path: p.path.as_ref().map(|pb| pb.display().to_string()),
+                path: p.source_path.clone(),
                 enabled: p.enabled,
                 boost: p.boost,
                 total_entries: p.entries.len(),
@@ -290,7 +288,7 @@ impl DictPackManager {
     pub fn get_stats(&self, id: &str) -> Option<DictPackStats> {
         self.packs.iter().find(|p| p.id == id).map(|p| DictPackStats {
             id: p.id.clone(),
-            path: p.path.as_ref().map(|pb| pb.display().to_string()),
+            path: p.source_path.clone(),
             enabled: p.enabled,
             boost: p.boost,
             total_entries: p.entries.len(),
@@ -301,26 +299,25 @@ impl DictPackManager {
         })
     }
 
-    /// Load (or replace by `id`) a dictionary pack from a local file without immediately
+    /// Stage (or replace by `id`) a dictionary pack from in-memory text without immediately
     /// rebuilding the combined runtime index. Call `rebuild_index` once after staging a batch.
-    pub fn stage_pack_from_file(
+    pub fn stage_pack_from_str(
         &mut self,
         id: String,
-        path: &Path,
+        content: &str,
+        source_path: Option<String>,
         enabled: bool,
         boost: f64,
     ) -> Result<(), String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("无法读取词典包 {}: {}", path.display(), e))?;
         let id = id.trim().to_string();
         if id.is_empty() {
             return Err("词典包 ID 不能为空".to_string());
         }
-        let raw_entries = parse_pack_content(&content);
+        let raw_entries = parse_pack_content(content);
         let normalized = normalize_pack_weights(raw_entries);
         let pack = LoadedDictPack {
             id: id.clone(),
-            path: Some(path.to_path_buf()),
+            source_path,
             enabled,
             boost: boost.max(0.0),
             entries: normalized,
@@ -337,29 +334,6 @@ impl DictPackManager {
         Ok(())
     }
 
-    /// Load (or replace by `id`) a dictionary pack from a local file.
-    pub fn load_pack_from_file(
-        &mut self,
-        id: String,
-        path: &Path,
-        enabled: bool,
-        boost: f64,
-        lexicon: &Lexicon,
-        max_boost: f64,
-    ) -> Result<DictPackStats, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("无法读取词典包 {}: {}", path.display(), e))?;
-        self.load_pack_from_str(
-            id,
-            &content,
-            Some(path.to_path_buf()),
-            enabled,
-            boost,
-            lexicon,
-            max_boost,
-        )
-    }
-
     /// Load (or replace by `id`) a dictionary pack from in-memory text content.
     ///
     /// Supports all 4 formats (even mixed inside the same file):
@@ -372,37 +346,14 @@ impl DictPackManager {
         &mut self,
         id: String,
         content: &str,
-        path: Option<PathBuf>,
+        source_path: Option<String>,
         enabled: bool,
         boost: f64,
         lexicon: &Lexicon,
         max_boost: f64,
     ) -> Result<DictPackStats, String> {
+        self.stage_pack_from_str(id.clone(), content, source_path, enabled, boost)?;
         let id = id.trim().to_string();
-        if id.is_empty() {
-            return Err("词典包 ID 不能为空".to_string());
-        }
-        let raw_entries = parse_pack_content(content);
-        let normalized = normalize_pack_weights(raw_entries);
-
-        let pack = LoadedDictPack {
-            id: id.clone(),
-            path,
-            enabled,
-            boost: boost.max(0.0),
-            entries: normalized,
-            zh_count: 0,
-            en_count: 0,
-            mixed_count: 0,
-            skipped_count: 0,
-        };
-
-        if let Some(existing) = self.packs.iter_mut().find(|p| p.id == id) {
-            *existing = pack;
-        } else {
-            self.packs.push(pack);
-        }
-
         self.rebuild_index(lexicon, max_boost);
         Ok(self.get_stats(&id).unwrap())
     }
@@ -448,53 +399,6 @@ impl DictPackManager {
         } else {
             false
         }
-    }
-
-    pub fn reload_pack(
-        &mut self,
-        id: &str,
-        lexicon: &Lexicon,
-        max_boost: f64,
-    ) -> Result<DictPackStats, String> {
-        let (path, enabled, boost) = {
-            let p = self
-                .packs
-                .iter()
-                .find(|p| p.id == id)
-                .ok_or_else(|| format!("未找到词典包 '{}'", id))?;
-            let path = p
-                .path
-                .clone()
-                .ok_or_else(|| format!("词典包 '{}' 为内存注入包，无对应文件路径可重载", id))?;
-            (path, p.enabled, p.boost)
-        };
-        self.load_pack_from_file(id.to_string(), &path, enabled, boost, lexicon, max_boost)
-    }
-
-    pub fn reload_all(&mut self, lexicon: &Lexicon, max_boost: f64) -> Result<usize, String> {
-        let targets: Vec<(String, PathBuf, bool, f64)> = self
-            .packs
-            .iter()
-            .filter_map(|p| {
-                p.path
-                    .as_ref()
-                    .map(|path| (p.id.clone(), path.clone(), p.enabled, p.boost))
-            })
-            .collect();
-        let mut reloaded = 0usize;
-        for (id, path, enabled, boost) in targets {
-            let content = fs::read_to_string(&path)
-                .map_err(|e| format!("重载词典包 '{}' ({}) 失败: {}", id, path.display(), e))?;
-            let normalized = normalize_pack_weights(parse_pack_content(&content));
-            if let Some(p) = self.packs.iter_mut().find(|p| p.id == id) {
-                p.entries = normalized;
-                p.enabled = enabled;
-                p.boost = boost;
-                reloaded += 1;
-            }
-        }
-        self.rebuild_index(lexicon, max_boost);
-        Ok(reloaded)
     }
 
     pub fn clear(&mut self) {

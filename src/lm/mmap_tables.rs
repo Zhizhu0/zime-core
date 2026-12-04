@@ -1,10 +1,7 @@
+use crate::bytes::{stable_hash_bytes, ByteBuffer};
 use crate::lm::{FxHashMap, TrigramLM, BOS, CLASS_ENG, CLASS_NUM, CLASS_SYM, EOS, NO_ID, UNK};
-use crate::mmap::{stable_hash_bytes, MmapFile};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Read};
-use std::path::Path;
-use std::sync::Arc;
+use std::io::{Cursor, Read};
 
 const BIN_MAGIC_V1: &[u8; 8] = b"ZIME3G01";
 const BIN_MAGIC_V2: &[u8; 8] = b"ZIME3G02";
@@ -12,10 +9,10 @@ const BIN_MAGIC_V3: &[u8; 8] = b"ZIME3G03";
 const FLAG_COMPACT_U16_IDS: u32 = 1 << 0;
 
 /// Zero-copy CSR (Compressed Sparse Row) + optional zero-heap vocab hash view
-/// over a `ZIME3G03` (or backward-compatible `ZIME3G02`) memory-mapped file.
+/// over a `ZIME3G03` (or backward-compatible `ZIME3G02`) read-only byte buffer.
 #[derive(Debug, Clone)]
 pub(super) struct MmapTables {
-    mmap: Arc<MmapFile>,
+    mmap: ByteBuffer,
     vocab_len: usize,
     pub(super) has_mmap_vocab: bool,
     compact_u16: bool,
@@ -277,30 +274,29 @@ impl MmapTables {
 }
 
 impl TrigramLM {
-    pub fn load_binary(path: &Path) -> Result<Self, String> {
-        let mut head = [0u8; 8];
-        {
-            let mut f = File::open(path)
-                .map_err(|e| format!("无法打开二进制 3-gram 模型 {}: {}", path.display(), e))?;
-            f.read_exact(&mut head).map_err(|e| e.to_string())?;
+    /// Load a binary 3-gram model (`ZIME3G03`, `ZIME3G02`, or `ZIME3G01`) purely from a read-only
+    /// `ByteBuffer` with zero filesystem I/O.
+    pub fn from_bytes(mmap: ByteBuffer) -> Result<Self, String> {
+        let bytes = mmap.as_bytes();
+        if bytes.len() < 8 {
+            return Err("二进制 3-gram 模型数据过短".to_string());
         }
-
-        if &head == BIN_MAGIC_V3 {
-            Self::load_binary_v3_mmap(path)
-        } else if &head == BIN_MAGIC_V2 {
-            Self::load_binary_v2_mmap(path)
-        } else if &head == BIN_MAGIC_V1 {
-            Self::load_binary_v1(path)
+        let head = &bytes[0..8];
+        if head == BIN_MAGIC_V3 {
+            Self::load_binary_v3_mmap(mmap)
+        } else if head == BIN_MAGIC_V2 {
+            Self::load_binary_v2_mmap(mmap)
+        } else if head == BIN_MAGIC_V1 {
+            Self::load_binary_v1(bytes)
         } else {
-            Err(format!("模型文件头不匹配: {}", path.display()))
+            Err("模型文件头不匹配".to_string())
         }
     }
 
-    fn load_binary_v3_mmap(path: &Path) -> Result<Self, String> {
-        let mmap = Arc::new(MmapFile::open_readonly(path)?);
+    fn load_binary_v3_mmap(mmap: ByteBuffer) -> Result<Self, String> {
         let bytes = mmap.as_bytes();
         if bytes.len() < 64 {
-            return Err(format!("ZIME3G03 模型文件损坏 (过短): {}", path.display()));
+            return Err("ZIME3G03 模型数据损坏 (过短)".to_string());
         }
 
         let total_tokens = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as f64;
@@ -457,11 +453,10 @@ impl TrigramLM {
         ))
     }
 
-    fn load_binary_v2_mmap(path: &Path) -> Result<Self, String> {
-        let mmap = Arc::new(MmapFile::open_readonly(path)?);
+    fn load_binary_v2_mmap(mmap: ByteBuffer) -> Result<Self, String> {
         let bytes = mmap.as_bytes();
         if bytes.len() < 64 {
-            return Err(format!("ZIME3G02 模型文件损坏 (过短): {}", path.display()));
+            return Err("ZIME3G02 模型数据损坏 (过短)".to_string());
         }
 
         let total_tokens = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as f64;
@@ -570,15 +565,13 @@ impl TrigramLM {
         ))
     }
 
-    fn load_binary_v1(path: &Path) -> Result<Self, String> {
-        let file = File::open(path)
-            .map_err(|e| format!("无法打开二进制 3-gram 模型 {}: {}", path.display(), e))?;
-        let mut r = BufReader::with_capacity(1 << 20, file);
+    fn load_binary_v1(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = Cursor::new(bytes);
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
         if &magic != BIN_MAGIC_V1 {
-            return Err(format!("模型文件头不匹配: {}", path.display()));
+            return Err("模型文件头不匹配".to_string());
         }
 
         let total_tokens = read_u64(&mut r)? as f64;

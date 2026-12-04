@@ -8,7 +8,7 @@ use crate::input::{InputToken, KeyboardLayout, ResolvedToken};
 use crate::lexicon::Lexicon;
 use crate::lm::TrigramLM;
 use crate::pinyin::ShuangpinDecoder;
-use crate::user_model::UserProfile;
+use crate::user_model::{UserLexiconView, UserProfile};
 use std::collections::HashMap;
 
 pub use self::pinyin_channels::collect_start_single_char_edges;
@@ -93,8 +93,15 @@ pub(super) struct LatticeBuildCtx<'a> {
     pub(super) char_lm: Option<&'a TrigramLM>,
     pub(super) active_ctx: Option<&'a ContextIndex>,
     pub(super) active_packs: Option<&'a DictPackIndex>,
-    pub(super) user_profile: Option<&'a UserProfile>,
+    pub(super) user: Option<&'a UserLexiconView>,
     pub(super) now_ts: u64,
+}
+
+impl<'a> LatticeBuildCtx<'a> {
+    #[inline]
+    pub(super) fn user_profile(&self) -> Option<&'a UserProfile> {
+        self.user.map(|u| &u.profile)
+    }
 }
 
 #[inline]
@@ -179,7 +186,7 @@ pub fn build_lattice(
             &config.context,
         ))
     };
-    build_lattice_from_tokens(
+    build_lattice_from_tokens_at(
         &tokens,
         &layout,
         config,
@@ -190,36 +197,7 @@ pub fn build_lattice(
         ctx_idx.as_ref(),
         None,
         None,
-    )
-}
-
-/// Unified Lattice builder consuming arbitrary `InputToken` streams (physical keys, continuous
-/// touch coordinates, or external neural soft-key distributions).
-#[allow(clippy::too_many_arguments)]
-pub fn build_lattice_from_tokens(
-    tokens: &[InputToken],
-    layout: &KeyboardLayout,
-    config: &EngineConfig,
-    sp_decoder: &ShuangpinDecoder,
-    lexicon: &Lexicon,
-    lm: &TrigramLM,
-    char_lm: Option<&TrigramLM>,
-    context_index: Option<&ContextIndex>,
-    dict_packs: Option<&DictPackIndex>,
-    user_profile: Option<&UserProfile>,
-) -> Lattice {
-    build_lattice_from_tokens_at(
-        tokens,
-        layout,
-        config,
-        sp_decoder,
-        lexicon,
-        lm,
-        char_lm,
-        context_index,
-        dict_packs,
-        user_profile,
-        crate::user_model::current_unix_ts(),
+        0,
     )
 }
 
@@ -234,7 +212,7 @@ pub fn build_lattice_from_tokens_at(
     char_lm: Option<&TrigramLM>,
     context_index: Option<&ContextIndex>,
     dict_packs: Option<&DictPackIndex>,
-    user_profile: Option<&UserProfile>,
+    user: Option<&UserLexiconView>,
     now_ts: u64,
 ) -> Lattice {
     let n = tokens.len();
@@ -307,7 +285,7 @@ pub fn build_lattice_from_tokens_at(
         char_lm,
         active_ctx: context_index.filter(|c| !c.is_empty()),
         active_packs: dict_packs.filter(|p| !p.is_empty()),
-        user_profile,
+        user: user.filter(|u| !u.is_empty()),
         now_ts,
     };
 

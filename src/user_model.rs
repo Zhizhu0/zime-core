@@ -1,15 +1,10 @@
+use crate::lexicon::{
+    sort_cap_normalize, upsert_word, ArenaTrieNode, Lexicon, SyllableTrie, TrieView, WordEntry,
+    WordRef,
+};
+use crate::pinyin::{normalize_syllable, syllable_initial_char, syllable_to_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub fn current_unix_ts() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecayedCount {
@@ -159,23 +154,12 @@ impl UserProfile {
             .unwrap_or(0.0)
     }
 
-    pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("无法读取用户画像 {}: {}", path.display(), e))?;
-        serde_json::from_str(&text)
-            .map_err(|e| format!("解析用户画像 {} 失败: {}", path.display(), e))
+    pub fn from_json_str(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("解析用户画像 JSON 失败: {}", e))
     }
 
-    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("序列化用户画像失败: {}", e))?;
-        fs::write(path, text)
-            .map_err(|e| format!("保存用户画像 {} 失败: {}", path.display(), e))
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("序列化用户画像失败: {}", e))
     }
 
     pub fn add_or_boost_zh_word(&mut self, word: &str, pinyin: &str, delta: f64, now_ts: u64) {
@@ -630,7 +614,239 @@ impl UserProfile {
     }
 }
 
-pub(crate) fn is_valid_ascii_completion(s: &str) -> bool {
+/// Immutable compiled user-dictionary + personalized-LM snapshot passed read-only into `zime-core`.
+///
+/// Managed and updated exclusively by the runtime layer (e.g. `zime-runtime`); `zime-core` never
+/// owns or mutates user dictionaries or profiles.
+#[derive(Debug, Clone)]
+pub struct UserLexiconView {
+    pub profile: UserProfile,
+    pub syllable_trie: SyllableTrie,
+    pub jianpin_map: HashMap<String, Vec<WordEntry>>,
+    pub zh_word_freq: HashMap<String, u64>,
+    pub en_words: HashMap<String, WordEntry>,
+    pub en_typo_keys: Vec<String>,
+    pub en_typo_buckets: HashMap<(u8, u8, u8), Vec<u32>>,
+    pub max_jianpin_len: usize,
+    pub max_en_len: usize,
+}
+
+impl Default for UserLexiconView {
+    fn default() -> Self {
+        Self {
+            profile: UserProfile::default(),
+            syllable_trie: SyllableTrie {
+                nodes: vec![ArenaTrieNode::default()],
+                root_children: Vec::new(),
+            },
+            jianpin_map: HashMap::new(),
+            zh_word_freq: HashMap::new(),
+            en_words: HashMap::new(),
+            en_typo_keys: Vec::new(),
+            en_typo_buckets: HashMap::new(),
+            max_jianpin_len: 0,
+            max_en_len: 0,
+        }
+    }
+}
+
+impl UserLexiconView {
+    /// Compile an immutable `UserLexiconView` from a `UserProfile` and base `Lexicon`.
+    pub fn build(profile: UserProfile, base_lexicon: &Lexicon) -> Self {
+        let mut view = Self {
+            profile,
+            ..Self::default()
+        };
+        let zh_words: Vec<(String, String, u64)> = view
+            .profile
+            .zh_words
+            .iter()
+            .map(|zw| {
+                (
+                    zw.word.clone(),
+                    zw.pinyin.clone(),
+                    (50_000.0 + zw.count.weight * 20_000.0) as u64,
+                )
+            })
+            .collect();
+        for (word, pinyin, freq) in &zh_words {
+            view.index_zh_word(word, pinyin, *freq);
+        }
+
+        // Index committed multi-char Chinese words into user Jianpin map so frequently typed
+        // words (e.g. `神经` -> `sj`, `好好好` -> `hhh`) are never truncated out of base Jianpin.
+        let uni_words: Vec<(String, u64)> = view
+            .profile
+            .unigrams
+            .iter()
+            .filter_map(|(word, cnt)| {
+                let clen = word.chars().count();
+                if (2..=6).contains(&clen)
+                    && cnt.commits >= 1
+                    && word.chars().all(crate::context::is_cjk_char)
+                {
+                    Some((word.clone(), (60_000.0 + cnt.weight * 10_000.0) as u64))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (word, freq) in &uni_words {
+            for path in base_lexicon.phrase_to_syllable_paths(word, 2) {
+                view.index_jianpin_path(word, &path, *freq);
+            }
+        }
+        for list in view.jianpin_map.values_mut() {
+            sort_cap_normalize(list, 24);
+        }
+
+        // Compile user English words & typo buckets
+        let mut en_max = base_lexicon.en_max_freq.max(1.0);
+        for ew in &view.profile.en_words {
+            let freq = (80_000.0 + ew.count.weight * 10_000.0) as u64;
+            if (freq as f64) > en_max {
+                en_max = freq as f64;
+            }
+            let lower = ew.word.to_ascii_lowercase();
+            let len = lower.chars().count();
+            if len > view.max_en_len {
+                view.max_en_len = len;
+            }
+            let entry = view.en_words.entry(lower).or_insert_with(|| WordEntry {
+                word: ew.word.clone(),
+                freq,
+                log_prob: 0.0,
+            });
+            if freq > entry.freq {
+                entry.freq = freq;
+                entry.word = ew.word.clone();
+            }
+        }
+        for (lower, entry) in &mut view.en_words {
+            entry.log_prob = ((entry.freq as f64) / en_max).ln();
+            let bytes = lower.as_bytes();
+            let len = bytes.len();
+            if (3..=16).contains(&len) && bytes.iter().all(|b| b.is_ascii_lowercase()) {
+                let idx = view.en_typo_keys.len() as u32;
+                view.en_typo_keys.push(lower.clone());
+                view.en_typo_buckets
+                    .entry((len as u8, bytes[0], bytes[len - 1]))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        view
+    }
+
+    fn index_zh_word(&mut self, word: &str, pinyin: &str, freq: u64) {
+        let mut syl_ids = Vec::new();
+        let mut jp_buf = String::new();
+        for raw_syl in pinyin.split_whitespace() {
+            let norm = normalize_syllable(raw_syl);
+            if let Some(id) = syllable_to_id(&norm) {
+                syl_ids.push(id);
+                if let Some(init_ch) = syllable_initial_char(&norm) {
+                    jp_buf.push(init_ch);
+                }
+            } else {
+                return;
+            }
+        }
+        if syl_ids.is_empty() {
+            return;
+        }
+        let entry_freq = self.zh_word_freq.entry(word.to_string()).or_insert(0);
+        if freq > *entry_freq {
+            *entry_freq = freq;
+        }
+        self.syllable_trie.insert(&syl_ids, word, freq);
+        let mut cur = 0u32;
+        let mut ok = true;
+        for &sid in &syl_ids {
+            if let Some(next) = self.syllable_trie.child_of(cur, sid) {
+                cur = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            sort_cap_normalize(&mut self.syllable_trie.nodes[cur as usize].words, 24);
+        }
+        if (2..=8).contains(&syl_ids.len()) && jp_buf.len() == syl_ids.len() {
+            if jp_buf.len() > self.max_jianpin_len {
+                self.max_jianpin_len = jp_buf.len();
+            }
+            let list = self.jianpin_map.entry(jp_buf).or_default();
+            upsert_word(list, word, freq);
+        }
+    }
+
+    fn index_jianpin_path(&mut self, word: &str, syl_ids: &[u16], freq: u64) {
+        if !(2..=8).contains(&syl_ids.len()) {
+            return;
+        }
+        if let Some(jp) = Lexicon::syllable_path_jianpin(syl_ids) {
+            if jp.len() == syl_ids.len() {
+                if jp.len() > self.max_jianpin_len {
+                    self.max_jianpin_len = jp.len();
+                }
+                let list = self.jianpin_map.entry(jp).or_default();
+                upsert_word(list, word, freq);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn overlay_trie(&self) -> Option<TrieView<'_>> {
+        if !self.syllable_trie.is_empty() {
+            Some(TrieView::Memory(&self.syllable_trie))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn contains_zh_word(&self, word: &str) -> bool {
+        !self.zh_word_freq.is_empty() && self.zh_word_freq.contains_key(word)
+    }
+
+    #[inline]
+    pub fn zh_word_freq(&self, word: &str) -> Option<u64> {
+        self.zh_word_freq.get(word).copied()
+    }
+
+    #[inline]
+    pub fn has_jianpin(&self, key: &str) -> bool {
+        !self.jianpin_map.is_empty() && self.jianpin_map.contains_key(key)
+    }
+
+    #[inline]
+    pub fn for_each_jianpin<F: FnMut(WordRef<'_>)>(&self, key: &str, max_cap: usize, mut f: F) {
+        if !self.jianpin_map.is_empty() {
+            if let Some(entries) = self.jianpin_map.get(key) {
+                for entry in entries.iter().take(max_cap.max(16)) {
+                    f(WordRef {
+                        word: entry.word.as_str(),
+                        freq: entry.freq,
+                        log_prob: entry.log_prob,
+                    });
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_empty()
+            && self.syllable_trie.is_empty()
+            && self.jianpin_map.is_empty()
+            && self.en_words.is_empty()
+    }
+}
+
+pub fn is_valid_ascii_completion(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 4 || bytes.len() > 36 {
         return false;

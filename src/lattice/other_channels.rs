@@ -13,11 +13,13 @@ pub(super) fn emit_jianpin_at(
 ) {
     let n = ctx.resolved.len();
     let min_len = ctx.config.decoder.jianpin_min_len.max(2);
+    let user_max_jp = ctx.user.map(|u| u.max_jianpin_len).unwrap_or(0);
     let ctx_max_jp = ctx.active_ctx.map(|c| c.max_zh_jianpin_len).unwrap_or(0);
     let pack_max_jp = ctx.active_packs.map(|p| p.max_zh_jianpin_len).unwrap_or(0);
     let max_len = ctx
         .lexicon
         .max_jianpin_len
+        .max(user_max_jp)
         .max(ctx_max_jp)
         .max(pack_max_jp)
         .min(n - i);
@@ -87,6 +89,31 @@ pub(super) fn emit_jianpin_at(
                             is_typo: false,
                         });
                     });
+                if let Some(user) = ctx.user {
+                    user.for_each_jianpin(key, ctx.config.decoder.max_word_candidates, |entry| {
+                        if emitted_words.iter().any(|w| w == entry.word) {
+                            return;
+                        }
+                        emitted_words.push(entry.word.to_string());
+                        let tid = ctx.lm.get_id(entry.word);
+                        let cids = chinese_char_ids(entry.word, ctx.char_lm);
+                        out.push(LatticeEdge {
+                            start: i,
+                            end: i + len,
+                            text: entry.word.to_string(),
+                            lm_token: entry.word.to_string(),
+                            lm_token_id: tid,
+                            char_lm_ids: cids,
+                            syl_ids: Vec::new(),
+                            syl_lens: Vec::new(),
+                            channel: ChannelKind::Jianpin,
+                            lex_log_prob: entry.log_prob,
+                            reading_log_prob: 0.0,
+                            typo_score: *sc,
+                            is_typo: false,
+                        });
+                    });
+                }
                 if let Some(c) = ctx.active_ctx {
                     if let Some(words) = c.zh_jianpin.get(key) {
                         let sp_active_here = ctx.config.channels.is_enabled(ChannelKind::Shuangpin)
@@ -282,7 +309,8 @@ pub(super) fn emit_english_at(
         .active_ctx
         .map(|c| c.max_en_len)
         .unwrap_or(0)
-        .max(ctx.active_packs.map(|p| p.max_en_len).unwrap_or(0));
+        .max(ctx.active_packs.map(|p| p.max_en_len).unwrap_or(0))
+        .max(ctx.user.map(|u| u.max_en_len).unwrap_or(0));
     let max_len = (ctx.lexicon.max_en_len.max(max_boost_len) + 1).min(n - i);
     if max_len < min_len {
         return;
@@ -349,7 +377,10 @@ pub(super) fn emit_english_at(
             let mut any_hit = false;
             for (w, sc) in &sorted {
                 let is_primary_word = primary_alive && w == &primary_buf;
-                let lex_entry = ctx.lexicon.en_words.get(w);
+                let lex_entry = ctx
+                    .user
+                    .and_then(|u| u.en_words.get(w))
+                    .or_else(|| ctx.lexicon.en_words.get(w));
                 let mut emitted_raw = false;
                 let mut emitted_lex = false;
                 let mut word_hit = false;
@@ -695,7 +726,11 @@ fn emit_english_typo_edges(
         if target_lower.len() < 4 {
             return;
         }
-        if let Some(entry) = ctx.lexicon.en_words.get(target_lower) {
+        if let Some(entry) = ctx
+            .user
+            .and_then(|u| u.en_words.get(target_lower))
+            .or_else(|| ctx.lexicon.en_words.get(target_lower))
+        {
             if let Some(pen) =
                 english_typo_penalty(word_buf, target_lower, ctx.layout, sub_pen, tr_pen)
             {
@@ -718,6 +753,21 @@ fn emit_english_typo_edges(
                 best_en.push((entry.word.as_str(), entry.log_prob, pen));
             }
         }
+        if let Some(user) = ctx.user {
+            for (target_lower, entry) in &user.en_words {
+                let tlen = target_lower.len();
+                if tlen + 1 < len || tlen > len + 1 || tlen < 4 {
+                    continue;
+                }
+                if let Some(pen) =
+                    english_typo_penalty(word_buf, target_lower, ctx.layout, sub_pen, tr_pen)
+                {
+                    if !best_en.iter().any(|(w, _, _)| *w == entry.word.as_str()) {
+                        best_en.push((entry.word.as_str(), entry.log_prob, pen));
+                    }
+                }
+            }
+        }
     } else {
         // 1. O(1) bucket lookup for all interior edits (first & last byte unchanged)
         let first = bytes[0];
@@ -731,6 +781,14 @@ fn emit_english_typo_edges(
                 for &idx in idxs {
                     let target_lower = &ctx.lexicon.en_typo_keys[idx as usize];
                     try_target(target_lower);
+                }
+            }
+            if let Some(user) = ctx.user {
+                if let Some(idxs) = user.en_typo_buckets.get(&(tlen as u8, first, last)) {
+                    for &idx in idxs {
+                        let target_lower = &user.en_typo_keys[idx as usize];
+                        try_target(target_lower);
+                    }
                 }
             }
         }
@@ -1185,7 +1243,7 @@ pub(super) fn emit_user_prefix_completions_at(
     i: usize,
     out: &mut Vec<LatticeEdge>,
 ) {
-    let Some(up) = ctx.user_profile else {
+    let Some(up) = ctx.user_profile() else {
         return;
     };
     if up.is_empty() {

@@ -2,8 +2,6 @@ use crate::config::ChannelKind;
 use crate::decoder::{Candidate, SegmentDetail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Path;
 
 fn default_true_emoji() -> bool {
     true
@@ -114,12 +112,6 @@ impl EmojiMapper {
             }
         }
         added
-    }
-
-    pub fn load_from_file(&mut self, path: &Path) -> Result<usize, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("无法读取 Emoji 映射表 {}: {}", path.display(), e))?;
-        Ok(self.load_from_str(&content))
     }
 
     #[inline]

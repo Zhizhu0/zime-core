@@ -102,7 +102,7 @@ pub(super) fn emit_shuangpin_at(
         sp_cands,
         out,
     );
-    if let Some(overlay) = ctx.lexicon.overlay_trie() {
+    if let Some(overlay) = ctx.user.and_then(|u| u.overlay_trie()) {
         syl_path.clear();
         syl_lens.clear();
         let overlay_cap = if is_t9 { out.len() + 40 } else { usize::MAX };
@@ -203,7 +203,7 @@ pub(super) fn emit_quanpin_at(
         qp_cands,
         out,
     );
-    if let Some(overlay) = ctx.lexicon.overlay_trie() {
+    if let Some(overlay) = ctx.user.and_then(|u| u.overlay_trie()) {
         syl_path.clear();
         syl_lens.clear();
         let overlay_cap = if is_t9 { out.len() + 40 } else { usize::MAX };
@@ -302,6 +302,7 @@ pub(super) fn emit_trailing_single_initial(
         &ctx.resolved[i],
         ctx.sp_decoder,
         ctx.lexicon,
+        ctx.user,
         ctx.config,
         ctx.lm,
         ctx.char_lm,
@@ -353,6 +354,7 @@ pub(super) fn emit_non_trailing_single_initial(
         &ctx.resolved[i],
         ctx.sp_decoder,
         ctx.lexicon,
+        ctx.user,
         ctx.config,
         ctx.lm,
         ctx.char_lm,
@@ -373,6 +375,7 @@ pub fn collect_start_single_char_edges(
     config: &EngineConfig,
     sp_decoder: &ShuangpinDecoder,
     lexicon: &Lexicon,
+    user: Option<&crate::user_model::UserLexiconView>,
     lm: &TrigramLM,
     char_lm: Option<&TrigramLM>,
 ) -> Vec<LatticeEdge> {
@@ -412,7 +415,7 @@ pub fn collect_start_single_char_edges(
             config.typo.fuzzy_penalty,
         );
 
-        let tries = [Some(lexicon.primary_trie()), lexicon.overlay_trie()];
+        let tries = [Some(lexicon.primary_trie()), user.and_then(|u| u.overlay_trie())];
         for (syl_id, syl_len, pen, is_hard_typo) in sp_list {
             if is_t9_start && is_hard_typo {
                 continue;
@@ -459,7 +462,7 @@ pub fn collect_start_single_char_edges(
             config.typo.fuzzy_penalty,
         );
 
-        let tries = [Some(lexicon.primary_trie()), lexicon.overlay_trie()];
+        let tries = [Some(lexicon.primary_trie()), user.and_then(|u| u.overlay_trie())];
         for (syl_id, syl_len, pen, is_hard_typo) in qp_list {
             if is_t9_start && is_hard_typo {
                 continue;
@@ -554,6 +557,7 @@ pub fn collect_start_single_char_edges(
                 &resolved[0],
                 sp_decoder,
                 lexicon,
+                user,
                 config,
                 lm,
                 char_lm,
@@ -575,6 +579,7 @@ fn emit_single_initial_edges(
     tok: &ResolvedToken,
     sp_decoder: &ShuangpinDecoder,
     lexicon: &Lexicon,
+    user: Option<&crate::user_model::UserLexiconView>,
     config: &EngineConfig,
     lm: &TrigramLM,
     char_lm: Option<&TrigramLM>,
@@ -616,7 +621,7 @@ fn emit_single_initial_edges(
         } else {
             quanpin_initial_syllable_ids(ch)
         };
-        let tries = [Some(lexicon.primary_trie()), lexicon.overlay_trie()];
+        let tries = [Some(lexicon.primary_trie()), user.and_then(|u| u.overlay_trie())];
         for &syl_id in syl_ids {
             for trie in tries.into_iter().flatten() {
                 if let Some(child_idx) = trie.child_of(0, syl_id) {
@@ -739,7 +744,7 @@ fn emit_trie_node_words(
         for wi in cap..wcnt {
             let entry = trie.word_at(node_idx, wi);
             let in_user = ctx
-                .user_profile
+                .user_profile()
                 .map(|up| !up.unigrams.is_empty() && up.unigrams.contains_key(entry.word))
                 .unwrap_or(false);
             if in_user {
@@ -913,7 +918,7 @@ fn dfs_shuangpin(
                         for wi in 4..cwcnt {
                             let entry = trie.word_at(child_idx, wi);
                             let keep = ctx
-                                .user_profile
+                                .user_profile()
                                 .map(|up| up.unigrams.contains_key(entry.word))
                                 .unwrap_or(false)
                                 || ctx
@@ -1454,8 +1459,8 @@ fn add_shuangpin_cross_transpositions(
     let has_exact_word = |s: &[char]| -> bool {
         trie_has_exact_sp_word(s, 0, 0, ctx.sp_decoder, ctx.lexicon.primary_trie())
             || ctx
-                .lexicon
-                .overlay_trie()
+                .user
+                .and_then(|u| u.overlay_trie())
                 .map(|ov| trie_has_exact_sp_word(s, 0, 0, ctx.sp_decoder, ov))
                 .unwrap_or(false)
             || ctx
@@ -1529,7 +1534,7 @@ fn add_shuangpin_cross_transpositions(
                     penalty,
                     out,
                 );
-                if let Some(overlay) = ctx.lexicon.overlay_trie() {
+                if let Some(overlay) = ctx.user.and_then(|u| u.overlay_trie()) {
                     match_exact_shuangpin_slice(
                         ctx,
                         start,
@@ -1840,8 +1845,8 @@ fn add_quanpin_cross_transpositions(
     let has_exact_word = |s: &[char]| -> bool {
         trie_has_exact_qp_word(s, 0, 0, 0, ctx.lexicon.primary_trie())
             || ctx
-                .lexicon
-                .overlay_trie()
+                .user
+                .and_then(|u| u.overlay_trie())
                 .map(|ov| trie_has_exact_qp_word(s, 0, 0, 0, ov))
                 .unwrap_or(false)
             || ctx
@@ -1883,7 +1888,7 @@ fn add_quanpin_cross_transpositions(
                 penalty,
                 out,
             );
-            if let Some(overlay) = ctx.lexicon.overlay_trie() {
+            if let Some(overlay) = ctx.user.and_then(|u| u.overlay_trie()) {
                 match_exact_quanpin_slice(
                     ctx,
                     start,

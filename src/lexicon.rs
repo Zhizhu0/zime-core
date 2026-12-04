@@ -1,20 +1,14 @@
-use crate::mmap::{align_up, stable_hash_bytes, MmapFile};
+use crate::bytes::{align_up, stable_hash_bytes, ByteBuffer};
 use crate::pinyin::{id_to_syllable, syllable_count, syllable_initial_char, syllable_to_id};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
-const LEX_MAGIC_V1: &[u8; 8] = b"ZIMELX01";
+pub const LEX_MAGIC_V1: &[u8; 8] = b"ZIMELX01";
 const LEX_HEADER_LEN: usize = 128;
 const LEX_FLAG_LARGE_CORPUS: u32 = 1 << 0;
 const EMPTY_SLOT: u32 = u32::MAX;
 const EMPTY_SYL: u16 = u16::MAX;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct WordEntry {
@@ -209,7 +203,7 @@ impl<'a> TrieView<'a> {
 /// `char -> syllables` table with ~0 bytes of heap memory.
 #[derive(Debug)]
 pub struct MmapLexicon {
-    mmap: Arc<MmapFile>,
+    mmap: ByteBuffer,
     source_fingerprint: u64,
     jianpin_min_freq: u64,
     zh_word_count: usize,
@@ -252,14 +246,14 @@ pub struct MmapLexicon {
 }
 
 impl MmapLexicon {
-    pub fn open(path: &Path, expected_fingerprint: Option<u64>) -> Result<Self, String> {
-        let mmap = Arc::new(MmapFile::open_readonly(path)?);
+    /// Load a `ZIMELX01` zero-copy lexicon purely from a read-only `ByteBuffer`.
+    pub fn from_bytes(mmap: ByteBuffer, expected_fingerprint: Option<u64>) -> Result<Self, String> {
         let bytes = mmap.as_bytes();
         if bytes.len() < LEX_HEADER_LEN {
-            return Err(format!("ZIMELX01 文件过短: {}", path.display()));
+            return Err("ZIMELX01 数据过短".to_string());
         }
         if &bytes[0..8] != LEX_MAGIC_V1 {
-            return Err(format!("ZIMELX01 文件头不匹配: {}", path.display()));
+            return Err("ZIMELX01 文件头不匹配".to_string());
         }
 
         let source_fingerprint = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -406,8 +400,13 @@ impl MmapLexicon {
         })
     }
 
-    /// Compile an in-memory finalized `Lexicon` into a compact zero-copy `ZIMELX01` binary file.
-    pub fn save_from_lexicon(lex: &Lexicon, fingerprint: u64, dst: &Path) -> Result<(), String> {
+    /// Serialize an in-memory finalized `Lexicon` into the compact zero-copy `ZIMELX01` binary
+    /// format, streaming into any `Write` sink (with zero filesystem I/O inside `zime-core`).
+    pub fn write_from_lexicon<W: Write>(
+        lex: &Lexicon,
+        fingerprint: u64,
+        w: &mut W,
+    ) -> Result<(), String> {
         // 1. Build deduplicated string pool & word ID table from `zh_word_freq`
         let mut word_to_id: HashMap<&str, u32> = HashMap::with_capacity(lex.zh_word_freq.len() + 16);
         let mut words_vec: Vec<(&str, u32)> = Vec::with_capacity(lex.zh_word_freq.len() + 16);
@@ -550,16 +549,7 @@ impl MmapLexicon {
             .collect();
         char_entries.sort_unstable_by_key(|&(c, _)| c);
 
-        // 5. Write file cleanly with 4-byte aligned sections
-        if let Some(parent) = dst.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        let file = File::create(dst)
-            .map_err(|e| format!("无法创建词库缓存 {}: {}", dst.display(), e))?;
-        let mut w = BufWriter::with_capacity(1 << 20, file);
-
+        // 5. Write cleanly with 4-byte aligned sections
         let flags: u32 = if is_large { LEX_FLAG_LARGE_CORPUS } else { 0 };
         w.write_all(LEX_MAGIC_V1).map_err(|e| e.to_string())?;
         w.write_all(&fingerprint.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -594,29 +584,29 @@ impl MmapLexicon {
         }
 
         // All 4-byte aligned u32/f32 arrays
-        write_u32_slice(&mut w, &str_offsets)?;
-        write_u32_slice(&mut w, &zh_word_freqs)?;
-        write_u32_slice(&mut w, &zh_hash_table)?;
-        write_u32_slice(&mut w, root_children)?;
-        write_u32_slice(&mut w, &node_child_off)?;
-        write_u32_slice(&mut w, &child_nodes)?;
-        write_u32_slice(&mut w, &node_word_off)?;
-        write_u32_slice(&mut w, &trie_word_ids)?;
-        write_u32_slice(&mut w, &trie_word_freqs)?;
-        write_f32_slice(&mut w, &trie_word_logps)?;
-        write_u32_slice(&mut w, &jp_key_offsets)?;
-        write_u32_slice(&mut w, &jp_hash_table)?;
-        write_u32_slice(&mut w, &jp_word_off)?;
-        write_u32_slice(&mut w, &jp_word_ids)?;
-        write_f32_slice(&mut w, &jp_word_logps)?;
+        write_u32_slice(w, &str_offsets)?;
+        write_u32_slice(w, &zh_word_freqs)?;
+        write_u32_slice(w, &zh_hash_table)?;
+        write_u32_slice(w, root_children)?;
+        write_u32_slice(w, &node_child_off)?;
+        write_u32_slice(w, &child_nodes)?;
+        write_u32_slice(w, &node_word_off)?;
+        write_u32_slice(w, &trie_word_ids)?;
+        write_u32_slice(w, &trie_word_freqs)?;
+        write_f32_slice(w, &trie_word_logps)?;
+        write_u32_slice(w, &jp_key_offsets)?;
+        write_u32_slice(w, &jp_hash_table)?;
+        write_u32_slice(w, &jp_word_off)?;
+        write_u32_slice(w, &jp_word_ids)?;
+        write_f32_slice(w, &jp_word_logps)?;
         for &(ch_u32, _) in &char_entries {
             w.write_all(&ch_u32.to_le_bytes()).map_err(|e| e.to_string())?;
         }
 
         // All 2-byte aligned u16 arrays
-        write_u16_slice(&mut w, &child_syls)?;
+        write_u16_slice(w, &child_syls)?;
         for &(_, arr) in &char_entries {
-            write_u16_slice(&mut w, &arr)?;
+            write_u16_slice(w, &arr)?;
         }
 
         w.flush().map_err(|e| e.to_string())?;
@@ -916,19 +906,12 @@ pub struct Lexicon {
     pub syllable_trie: SyllableTrie,
     /// Base in-memory Jianpin index (used when not in mmap mode)
     pub jianpin_map: HashMap<String, Vec<WordEntry>>,
+    /// Immutable static base English dictionary
     pub en_words: HashMap<String, WordEntry>,
     /// Base in-memory Chinese word frequencies (used when not in mmap mode)
     pub zh_word_freq: HashMap<String, u64>,
-    /// Isolated user-profile overlay SyllableTrie (cleared & re-synced on profile switch)
-    pub user_syllable_trie: SyllableTrie,
-    /// Isolated user-profile overlay Jianpin index
-    pub user_jianpin_map: HashMap<String, Vec<WordEntry>>,
-    /// Isolated user-profile overlay Chinese word frequencies
-    pub user_zh_word_freq: HashMap<String, u64>,
-    /// Pristine snapshot of static base English words for clean profile switching
-    base_en_words: HashMap<String, WordEntry>,
-    base_max_jianpin_len: usize,
-    base_max_en_len: usize,
+    /// Maximum frequency in `en_words` (used to normalize user overlay English log-probs)
+    pub en_max_freq: f64,
     /// O(1) English typo candidate index: `(len, first_byte, last_byte)` -> indices into `en_typo_keys`.
     pub en_typo_keys: Vec<String>,
     pub en_typo_buckets: HashMap<(u8, u8, u8), Vec<u32>>,
@@ -951,15 +934,7 @@ impl Default for Lexicon {
             jianpin_map: HashMap::new(),
             en_words: HashMap::new(),
             zh_word_freq: HashMap::new(),
-            user_syllable_trie: SyllableTrie {
-                nodes: vec![ArenaTrieNode::default()],
-                root_children: Vec::new(),
-            },
-            user_jianpin_map: HashMap::new(),
-            user_zh_word_freq: HashMap::new(),
-            base_en_words: HashMap::new(),
-            base_max_jianpin_len: 0,
-            base_max_en_len: 0,
+            en_max_freq: 1.0,
             en_typo_keys: Vec::new(),
             en_typo_buckets: HashMap::new(),
             char_to_syllables: HashMap::new(),
@@ -973,106 +948,39 @@ impl Default for Lexicon {
 }
 
 impl Lexicon {
-    pub fn load_from_files(zh_path: &Path, en_path: &Path) -> Result<Self, String> {
-        Self::load_from_dict_lists(&[zh_path], &[en_path], 3000)
-    }
-
-    /// Supports loading multiple Chinese & English dicts (both `.tsv` and Rime `.dict.yaml` formats)
-    pub fn load_from_dict_lists(
-        zh_paths: &[&Path],
-        en_paths: &[&Path],
+    /// Build a read-only `Lexicon` purely from in-memory Chinese and English dictionary texts.
+    /// Each slice item is `(content, is_rime_yaml)`.
+    pub fn from_dict_strs(
+        zh_dicts: &[(&str, bool)],
+        en_dicts: &[(&str, bool)],
         jianpin_min_freq: u64,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let mut lex = Self {
             jianpin_min_freq,
             ..Default::default()
         };
-
-        for path in zh_paths {
-            let content = fs::read_to_string(path)
-                .map_err(|e| format!("无法读取中文词库 {}: {}", path.display(), e))?;
-            let is_rime_yaml = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(".yaml") || n.ends_with(".yml"))
-                .unwrap_or(false);
-            lex.parse_zh_dict(&content, is_rime_yaml);
+        for &(content, is_rime_yaml) in zh_dicts {
+            lex.parse_zh_dict(content, is_rime_yaml);
         }
-
-        for path in en_paths {
-            let content = fs::read_to_string(path)
-                .map_err(|e| format!("无法读取英文词库 {}: {}", path.display(), e))?;
-            let is_rime_yaml = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(".yaml") || n.ends_with(".yml"))
-                .unwrap_or(false);
-            lex.parse_en_dict(&content, is_rime_yaml);
+        for &(content, is_rime_yaml) in en_dicts {
+            lex.parse_en_dict(content, is_rime_yaml);
         }
-
         lex.finalize();
-        Ok(lex)
+        lex
     }
 
-    /// Load Chinese dictionaries from a zero-copy `ZIMELX01` mmap cache if up-to-date,
-    /// otherwise compile the cache once, drop the temporary build heap, and re-open via `mmap`.
-    /// English dictionaries (tiny) are always loaded directly into memory.
-    pub fn load_or_build_mmap_cache(
-        zh_paths: &[&Path],
-        en_paths: &[&Path],
+    /// Build a read-only `Lexicon` backed by a zero-copy `MmapLexicon` plus optional in-memory
+    /// English dictionary texts `(content, is_rime_yaml)`.
+    pub fn from_mmap(
+        mmap_lex: Arc<MmapLexicon>,
+        en_dicts: &[(&str, bool)],
         jianpin_min_freq: u64,
-        cache_path: &Path,
-    ) -> Result<Self, String> {
-        let fingerprint = compute_dict_fingerprint(zh_paths, jianpin_min_freq)?;
-
-        let mmap_lex = match MmapLexicon::open(cache_path, Some(fingerprint)) {
-            Ok(m) => Arc::new(m),
-            Err(_) => {
-                // Build temporary lexicon in a tight scope so all ~120 MB build heap is freed before mmap
-                let tmp_path = unique_tmp_path(cache_path);
-                {
-                    let mut tmp_lex = Self {
-                        jianpin_min_freq,
-                        ..Default::default()
-                    };
-                    for path in zh_paths {
-                        let content = fs::read_to_string(path)
-                            .map_err(|e| format!("无法读取中文词库 {}: {}", path.display(), e))?;
-                        let is_rime_yaml = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.ends_with(".yaml") || n.ends_with(".yml"))
-                            .unwrap_or(false);
-                        tmp_lex.parse_zh_dict(&content, is_rime_yaml);
-                    }
-                    tmp_lex.finalize();
-                    MmapLexicon::save_from_lexicon(&tmp_lex, fingerprint, &tmp_path)?;
-                }
-
-                // Atomically publish cache; tolerate concurrent writers safely
-                if fs::rename(&tmp_path, cache_path).is_err() {
-                    if MmapLexicon::open(cache_path, Some(fingerprint)).is_ok() {
-                        let _ = fs::remove_file(&tmp_path);
-                    } else {
-                        let _ = fs::remove_file(cache_path);
-                        if fs::rename(&tmp_path, cache_path).is_err() {
-                            let _ = fs::remove_file(&tmp_path);
-                            return Self::load_from_dict_lists(zh_paths, en_paths, jianpin_min_freq);
-                        }
-                    }
-                }
-
-                Arc::new(MmapLexicon::open(cache_path, Some(fingerprint))?)
-            }
-        };
-
+    ) -> Self {
         let mut lex = Self {
             is_large_corpus_freq: mmap_lex.is_large_corpus_freq(),
             max_jianpin_len: mmap_lex.max_jianpin_len(),
-            base_max_jianpin_len: mmap_lex.max_jianpin_len(),
             jianpin_min_freq,
             static_mmap: Some(mmap_lex),
-            // Empty tries (no root_children allocation until dynamic user words are added)
             syllable_trie: SyllableTrie {
                 nodes: vec![ArenaTrieNode::default()],
                 root_children: Vec::new(),
@@ -1080,14 +988,7 @@ impl Lexicon {
             jianpin_map: HashMap::new(),
             en_words: HashMap::new(),
             zh_word_freq: HashMap::new(),
-            user_syllable_trie: SyllableTrie {
-                nodes: vec![ArenaTrieNode::default()],
-                root_children: Vec::new(),
-            },
-            user_jianpin_map: HashMap::new(),
-            user_zh_word_freq: HashMap::new(),
-            base_en_words: HashMap::new(),
-            base_max_en_len: 0,
+            en_max_freq: 1.0,
             char_to_syllables: HashMap::new(),
             high_freq_chars: HashSet::new(),
             max_en_len: 0,
@@ -1095,27 +996,15 @@ impl Lexicon {
             en_typo_buckets: HashMap::new(),
         };
         lex.rebuild_high_freq_chars();
-
-        for path in en_paths {
-            let content = fs::read_to_string(path)
-                .map_err(|e| format!("无法读取英文词库 {}: {}", path.display(), e))?;
-            let is_rime_yaml = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(".yaml") || n.ends_with(".yml"))
-                .unwrap_or(false);
-            lex.parse_en_dict(&content, is_rime_yaml);
+        for &(content, is_rime_yaml) in en_dicts {
+            lex.parse_en_dict(content, is_rime_yaml);
         }
         lex.finalize_en_words();
-        Ok(lex)
+        lex
     }
 
     pub fn load_from_str(zh_tsv: &str, en_tsv: &str) -> Self {
-        let mut lex = Self::default();
-        lex.parse_zh_dict(zh_tsv, false);
-        lex.parse_en_dict(en_tsv, false);
-        lex.finalize();
-        lex
+        Self::from_dict_strs(&[(zh_tsv, false)], &[(en_tsv, false)], 3000)
     }
 
     #[inline]
@@ -1181,27 +1070,7 @@ impl Lexicon {
     }
 
     #[inline]
-    pub fn overlay_trie(&self) -> Option<TrieView<'_>> {
-        if !self.user_syllable_trie.is_empty() {
-            Some(TrieView::Memory(&self.user_syllable_trie))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
     pub fn contains_zh_word(&self, word: &str) -> bool {
-        if let Some(m) = &self.static_mmap {
-            if m.contains_zh_word(word) {
-                return true;
-            }
-        }
-        (!self.zh_word_freq.is_empty() && self.zh_word_freq.contains_key(word))
-            || (!self.user_zh_word_freq.is_empty() && self.user_zh_word_freq.contains_key(word))
-    }
-
-    #[inline]
-    pub fn contains_base_zh_word(&self, word: &str) -> bool {
         if let Some(m) = &self.static_mmap {
             if m.contains_zh_word(word) {
                 return true;
@@ -1211,11 +1080,15 @@ impl Lexicon {
     }
 
     #[inline]
+    pub fn contains_base_zh_word(&self, word: &str) -> bool {
+        self.contains_zh_word(word)
+    }
+
+    #[inline]
     pub fn zh_word_freq(&self, word: &str) -> Option<u64> {
         let base_f = self.zh_word_freq.get(word).copied();
-        let user_f = self.user_zh_word_freq.get(word).copied();
         let mmap_f = self.static_mmap.as_ref().and_then(|m| m.zh_word_freq(word));
-        [mmap_f, base_f, user_f].into_iter().flatten().max()
+        [mmap_f, base_f].into_iter().flatten().max()
     }
 
     #[inline]
@@ -1225,7 +1098,6 @@ impl Lexicon {
             .map(|m| m.zh_word_count())
             .unwrap_or(0)
             + self.zh_word_freq.len()
-            + self.user_zh_word_freq.len()
     }
 
     #[inline]
@@ -1235,7 +1107,6 @@ impl Lexicon {
             .map(|m| m.jianpin_count())
             .unwrap_or(0)
             + self.jianpin_map.len()
-            + self.user_jianpin_map.len()
     }
 
     #[inline]
@@ -1250,8 +1121,7 @@ impl Lexicon {
                 return true;
             }
         }
-        (!self.jianpin_map.is_empty() && self.jianpin_map.contains_key(key))
-            || (!self.user_jianpin_map.is_empty() && self.user_jianpin_map.contains_key(key))
+        !self.jianpin_map.is_empty() && self.jianpin_map.contains_key(key)
     }
 
     #[inline]
@@ -1262,17 +1132,6 @@ impl Lexicon {
         if !self.jianpin_map.is_empty() {
             if let Some(entries) = self.jianpin_map.get(key) {
                 for entry in entries.iter().take(max_cap) {
-                    f(WordRef {
-                        word: entry.word.as_str(),
-                        freq: entry.freq,
-                        log_prob: entry.log_prob,
-                    });
-                }
-            }
-        }
-        if !self.user_jianpin_map.is_empty() {
-            if let Some(entries) = self.user_jianpin_map.get(key) {
-                for entry in entries.iter().take(max_cap.max(16)) {
                     f(WordRef {
                         word: entry.word.as_str(),
                         freq: entry.freq,
@@ -1430,147 +1289,6 @@ impl Lexicon {
         }
     }
 
-    /// Dynamically insert a user Chinese word into the isolated user-profile overlay SyllableTrie & Jianpin index.
-    pub fn add_user_zh_word(&mut self, word: &str, pinyin: &str, freq: u64) -> bool {
-        let mut syl_ids = Vec::new();
-        let mut jp_buf = String::new();
-        for raw_syl in pinyin.split_whitespace() {
-            let norm = crate::pinyin::normalize_syllable(raw_syl);
-            if let Some(id) = syllable_to_id(&norm) {
-                syl_ids.push(id);
-                if let Some(init_ch) = syllable_initial_char(&norm) {
-                    jp_buf.push(init_ch);
-                }
-            } else {
-                return false;
-            }
-        }
-        if syl_ids.is_empty() {
-            return false;
-        }
-
-        let entry_freq = self.user_zh_word_freq.entry(word.to_string()).or_insert(0);
-        if freq > *entry_freq {
-            *entry_freq = freq;
-        }
-
-        self.user_syllable_trie.insert(&syl_ids, word, freq);
-        let mut cur = 0u32;
-        let mut ok = true;
-        for &sid in &syl_ids {
-            if let Some(next) = self.user_syllable_trie.child_of(cur, sid) {
-                cur = next;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            sort_cap_normalize(&mut self.user_syllable_trie.nodes[cur as usize].words, 24);
-        }
-
-        if syl_ids.len() >= 2 && syl_ids.len() <= 8 && jp_buf.len() == syl_ids.len() {
-            if jp_buf.len() > self.max_jianpin_len {
-                self.max_jianpin_len = jp_buf.len();
-            }
-            let list = self.user_jianpin_map.entry(jp_buf).or_default();
-            upsert_word(list, word, freq);
-            sort_cap_normalize(list, 24);
-        }
-        true
-    }
-
-    /// Dynamically index a committed multi-char Chinese word into `user_jianpin_map`
-    /// so frequently used words (e.g. `神经` -> `sj`, `好好好` -> `hhh`) are never truncated
-    /// out of Jianpin candidates even when base `jianpin_map` is capped.
-    pub fn add_user_jianpin_word(&mut self, word: &str, syl_ids: &[u16], freq: u64) {
-        self.add_user_jianpin_word_raw(word, syl_ids, freq, true);
-    }
-
-    /// Insert into `user_jianpin_map` without sorting immediately; call `finalize_user_jianpin`
-    /// once after a bulk startup sync to avoid O(N²) re-sorting.
-    pub fn add_user_jianpin_word_deferred(&mut self, word: &str, syl_ids: &[u16], freq: u64) {
-        self.add_user_jianpin_word_raw(word, syl_ids, freq, false);
-    }
-
-    fn add_user_jianpin_word_raw(&mut self, word: &str, syl_ids: &[u16], freq: u64, sort_now: bool) {
-        if !(2..=8).contains(&syl_ids.len()) {
-            return;
-        }
-        if let Some(jp) = Self::syllable_path_jianpin(syl_ids) {
-            if jp.len() == syl_ids.len() {
-                if jp.len() > self.max_jianpin_len {
-                    self.max_jianpin_len = jp.len();
-                }
-                let list = self.user_jianpin_map.entry(jp).or_default();
-                upsert_word(list, word, freq);
-                if sort_now {
-                    sort_cap_normalize(list, 24);
-                }
-            }
-        }
-    }
-
-    pub fn finalize_user_jianpin(&mut self) {
-        for list in self.user_jianpin_map.values_mut() {
-            sort_cap_normalize(list, 24);
-        }
-    }
-
-    /// Dynamically insert a user English word into the live English lexicon.
-    pub fn add_user_en_word(&mut self, word: &str, freq: u64) {
-        self.add_en_word(word, freq);
-        let en_max: f64 = self
-            .en_words
-            .values()
-            .map(|e| e.freq as f64)
-            .fold(1.0, f64::max);
-        let lower = word.to_ascii_lowercase();
-        if let Some(entry) = self.en_words.get_mut(&lower) {
-            entry.log_prob = ((entry.freq as f64) / en_max).ln();
-        }
-        self.index_en_typo_key(&lower);
-    }
-
-    /// Bulk-insert user English words during startup profile sync, computing `en_max` once
-    /// instead of scanning the entire English dictionary per word.
-    pub fn add_user_en_words_batch(&mut self, words: &[(&str, u64)]) {
-        if words.is_empty() {
-            return;
-        }
-        let mut touched: Vec<String> = Vec::with_capacity(words.len());
-        for &(word, freq) in words {
-            self.add_en_word(word, freq);
-            touched.push(word.to_ascii_lowercase());
-        }
-        let en_max: f64 = self
-            .en_words
-            .values()
-            .map(|e| e.freq as f64)
-            .fold(1.0, f64::max);
-        for lower in &touched {
-            if let Some(entry) = self.en_words.get_mut(lower) {
-                entry.log_prob = ((entry.freq as f64) / en_max).ln();
-            }
-            self.index_en_typo_key(lower);
-        }
-    }
-
-    fn index_en_typo_key(&mut self, lower: &str) {
-        let bytes = lower.as_bytes();
-        let len = bytes.len();
-        if !(3..=16).contains(&len) || !bytes.iter().all(|b| b.is_ascii_lowercase()) {
-            return;
-        }
-        let key = (len as u8, bytes[0], bytes[len - 1]);
-        let list = self.en_typo_buckets.entry(key).or_default();
-        if !list.iter().any(|&idx| self.en_typo_keys[idx as usize] == lower) {
-            let idx = self.en_typo_keys.len() as u32;
-            self.en_typo_keys.push(lower.to_string());
-            list.push(idx);
-        }
-    }
-
     fn rebuild_en_typo_buckets(&mut self) {
         self.en_typo_keys.clear();
         self.en_typo_buckets.clear();
@@ -1589,38 +1307,21 @@ impl Lexicon {
         }
     }
 
-    /// Remove all dynamically inserted user-profile words (Chinese, Jianpin, and English)
-    /// while preserving the static base lexicon cleanly for profile isolation & switching.
-    pub fn clear_user_words(&mut self) {
-        self.user_syllable_trie = SyllableTrie {
-            nodes: vec![ArenaTrieNode::default()],
-            root_children: Vec::new(),
-        };
-        self.user_jianpin_map.clear();
-        self.user_zh_word_freq.clear();
-        self.en_words = self.base_en_words.clone();
-        self.max_jianpin_len = self.base_max_jianpin_len;
-        self.max_en_len = self.base_max_en_len;
-        self.rebuild_en_typo_buckets();
-    }
-
     fn finalize_en_words(&mut self) {
         let en_max: f64 = self
             .en_words
             .values()
             .map(|e| e.freq as f64)
             .fold(1.0, f64::max);
+        self.en_max_freq = en_max;
         for entry in self.en_words.values_mut() {
             entry.log_prob = ((entry.freq as f64) / en_max).ln();
         }
-        self.base_en_words = self.en_words.clone();
-        self.base_max_en_len = self.max_en_len;
         self.rebuild_en_typo_buckets();
     }
 
     pub fn finalize(&mut self) {
         self.is_large_corpus_freq = self.zh_word_count() > 20_000;
-        self.base_max_jianpin_len = self.max_jianpin_len;
         self.syllable_trie.finalize(24, 256);
 
         // Build reverse CJK char -> top syllable IDs (sorted by descending frequency)
@@ -1719,41 +1420,6 @@ impl Lexicon {
     }
 }
 
-fn compute_dict_fingerprint(zh_paths: &[&Path], jianpin_min_freq: u64) -> Result<u64, String> {
-    let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(LEX_MAGIC_V1);
-    buf.extend_from_slice(&jianpin_min_freq.to_le_bytes());
-    buf.extend_from_slice(&(zh_paths.len() as u64).to_le_bytes());
-    for path in zh_paths {
-        let meta = fs::metadata(path)
-            .map_err(|e| format!("无法读取词库元数据 {}: {}", path.display(), e))?;
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(&meta.len().to_le_bytes());
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
-                buf.extend_from_slice(&dur.as_secs().to_le_bytes());
-                buf.extend_from_slice(&dur.subsec_nanos().to_le_bytes());
-            }
-        }
-    }
-    Ok(stable_hash_bytes(&buf))
-}
-
-fn unique_tmp_path(base: &Path) -> std::path::PathBuf {
-    let pid = std::process::id();
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = base
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("lexicon.zlex");
-    base.with_file_name(format!("{}.{}.{}.tmp", file_name, pid, seq))
-}
-
 fn write_u16_slice<W: Write>(w: &mut W, slice: &[u16]) -> Result<(), String> {
     for &v in slice {
         w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -1775,7 +1441,7 @@ fn write_f32_slice<W: Write>(w: &mut W, slice: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
-fn upsert_word(list: &mut Vec<WordEntry>, word: &str, freq: u64) {
+pub(crate) fn upsert_word(list: &mut Vec<WordEntry>, word: &str, freq: u64) {
     if let Some(existing) = list.iter_mut().find(|e| e.word == word) {
         if freq > existing.freq {
             existing.freq = freq;
@@ -1789,7 +1455,7 @@ fn upsert_word(list: &mut Vec<WordEntry>, word: &str, freq: u64) {
     }
 }
 
-fn sort_cap_normalize(list: &mut Vec<WordEntry>, max_cap: usize) {
+pub(crate) fn sort_cap_normalize(list: &mut Vec<WordEntry>, max_cap: usize) {
     list.sort_by(|a, b| b.freq.cmp(&a.freq).then_with(|| a.word.cmp(&b.word)));
     if list.len() > max_cap {
         list.truncate(max_cap);

@@ -3,9 +3,7 @@ mod mmap_tables;
 use self::mmap_tables::MmapTables;
 use crate::lexicon::MmapLexicon;
 use std::collections::HashMap;
-use std::fs;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::path::Path;
 use std::sync::Arc;
 
 /// Fast non-cryptographic FxHash for integer n-gram keys (3x-5x faster than SipHash).
@@ -267,11 +265,10 @@ impl TrigramLM {
         self.total_tokens
     }
 
-    pub fn load_corpus_file(&mut self, path: &Path) -> Result<(), String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("无法读取语料文件 {}: {}", path.display(), e))?;
-        self.train_from_corpus(&content);
-        Ok(())
+    pub fn from_corpus_str(corpus: &str) -> Self {
+        let mut lm = Self::new();
+        lm.train_from_corpus(corpus);
+        lm
     }
 
     pub fn train_from_corpus(&mut self, corpus: &str) {

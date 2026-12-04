@@ -256,6 +256,38 @@ impl ContextIndex {
         self.hotword_count = 0;
     }
 
+    /// Create an empty `ContextIndex` pre-initialized with stop-characters from `lexicon`
+    /// for incremental ingestion.
+    pub fn new_for_lexicon(lexicon: &Lexicon) -> Self {
+        Self {
+            stop_chars: lexicon.high_freq_chars().clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Incrementally ingest only newly discovered page text / hotwords into an existing
+    /// `ContextIndex` without re-parsing previously ingested content.
+    pub fn ingest_incremental(
+        &mut self,
+        new_text: &str,
+        new_hotwords: &[String],
+        lexicon: &Lexicon,
+        cfg: &ContextConfig,
+    ) {
+        if !cfg.enabled {
+            return;
+        }
+        if self.stop_chars.is_empty() {
+            self.stop_chars = lexicon.high_freq_chars().clone();
+        }
+        if !new_text.is_empty() {
+            self.ingest_document(new_text, lexicon, cfg);
+        }
+        if !new_hotwords.is_empty() {
+            self.ingest_hotwords(new_hotwords, lexicon, cfg);
+        }
+    }
+
     /// Build a `ContextIndex` from an optional ultra-long page/article text plus explicit hotwords.
     pub fn build(
         page_text: &str,
