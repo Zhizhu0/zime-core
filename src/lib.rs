@@ -38,5 +38,6 @@ pub use s2t::{to_traditional, to_traditional_char};
 pub use session::{CompositionSession, SelectOutcome};
 pub use t2s::{to_simplified, to_simplified_char};
 pub use user_model::{
-    is_valid_ascii_completion, DecayedCount, UserEnWord, UserLexiconView, UserProfile, UserZhWord,
+    is_valid_ascii_completion, DecayedCount, UserCustomPhrase, UserEnWord, UserLexiconView,
+    UserPhraseAtom, UserProfile, UserZhWord,
 };

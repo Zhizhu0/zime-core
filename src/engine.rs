@@ -261,6 +261,7 @@ impl ZimeEngine {
         &self,
         hint: &'a ContextHint,
         base_ctx: Option<&'a ContextIndex>,
+        emoji: Option<&'a EmojiMapper>,
     ) -> (&'a str, &'a str, Option<Cow<'a, ContextIndex>>) {
         let left = hint.left_context.as_str();
         let right = hint.right_context.as_str();
@@ -294,10 +295,11 @@ impl ZimeEngine {
         } else {
             Cow::Owned(format!("{}\n{}", hint.page_text, left_tail))
         };
-        let overlay = ContextIndex::build(
+        let overlay = ContextIndex::build_with_emoji(
             combined_page_text.as_ref(),
             &hint.page_hotwords,
             &self.lexicon,
+            emoji,
             &self.config.context,
         );
         let merged = match base_ctx.filter(|c| !c.is_empty()) {
@@ -373,36 +375,47 @@ impl ZimeEngine {
                 }
                 if auto_annotate && seg.syl_ids.len() >= 2 {
                     let chars: Vec<char> = seg.text.chars().collect();
-                    if chars.len() == seg.syl_ids.len()
-                        && self.primary_trie_word_freq(&seg.text, &seg.syl_ids).is_none()
-                    {
-                        let mut best_std: Option<(u64, Vec<u16>)> = None;
-                        for path in self.lexicon.phrase_to_syllable_paths(&seg.text, 12) {
-                            if path.len() == chars.len() && path != seg.syl_ids {
-                                if let Some(freq) = self.primary_trie_word_freq(&seg.text, &path) {
-                                    if best_std.as_ref().map(|b| freq > b.0).unwrap_or(true) {
-                                        best_std = Some((freq, path));
+                    if chars.len() == seg.syl_ids.len() {
+                        let cur_freq = self.primary_trie_word_freq(&seg.text, &seg.syl_ids);
+                        let pack_approves = active_packs
+                            .map(|p| p.has_explicit_reading(&seg.text, &seg.syl_ids))
+                            .unwrap_or(false);
+                        if cur_freq.is_none() || !pack_approves {
+                            let min_std_freq = match cur_freq {
+                                None => 1,
+                                Some(cf) => cf.saturating_mul(5).div_ceil(2),
+                            };
+                            let mut best_std: Option<(u64, Vec<u16>)> = None;
+                            for path in self.lexicon.phrase_to_syllable_paths(&seg.text, 12) {
+                                if path.len() == chars.len() && path != seg.syl_ids {
+                                    if let Some(freq) = self.primary_trie_word_freq(&seg.text, &path)
+                                    {
+                                        if freq >= min_std_freq
+                                            && best_std.as_ref().map(|b| freq > b.0).unwrap_or(true)
+                                        {
+                                            best_std = Some((freq, path));
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if let Some((_, std_path)) = best_std {
-                            let mut rendered = String::with_capacity(seg.text.len() + 12);
-                            let mut diff = false;
-                            for (idx, &ch) in chars.iter().enumerate() {
-                                rendered.push(ch);
-                                if std_path[idx] != seg.syl_ids[idx] {
-                                    if let Some(syl_str) = id_to_syllable(std_path[idx]) {
-                                        rendered.push('（');
-                                        rendered.push_str(syl_str);
-                                        rendered.push('）');
-                                        diff = true;
+                            if let Some((_, std_path)) = best_std {
+                                let mut rendered = String::with_capacity(seg.text.len() + 12);
+                                let mut diff = false;
+                                for (idx, &ch) in chars.iter().enumerate() {
+                                    rendered.push(ch);
+                                    if std_path[idx] != seg.syl_ids[idx] {
+                                        if let Some(syl_str) = id_to_syllable(std_path[idx]) {
+                                            rendered.push('（');
+                                            rendered.push_str(syl_str);
+                                            rendered.push('）');
+                                            diff = true;
+                                        }
                                     }
                                 }
-                            }
-                            if diff {
-                                seg.display_text = Some(rendered);
-                                any_custom = true;
+                                if diff {
+                                    seg.display_text = Some(rendered);
+                                    any_custom = true;
+                                }
                             }
                         }
                     }
@@ -464,7 +477,7 @@ impl ZimeEngine {
         history: &DecoderHistory,
         res: &DecodeResources<'_>,
     ) -> Vec<Candidate> {
-        let (_left, right, ctx_idx) = self.resolve_context(context, res.context);
+        let (_left, right, ctx_idx) = self.resolve_context(context, res.context, res.emoji);
         let right_targets = self.build_right_targets(right);
         let active_ctx = ctx_idx.as_deref();
         let active_packs = self.active_dict_packs(res);
@@ -539,7 +552,7 @@ impl ZimeEngine {
         let now_ts = res.now_ts;
         let active_user = self.active_user(res);
         let active_profile = active_user.map(|u| &u.profile);
-        let (_left, right, ctx_idx) = self.resolve_context(context, res.context);
+        let (_left, right, ctx_idx) = self.resolve_context(context, res.context, res.emoji);
         let right_targets = self.build_right_targets(right);
         let active_ctx = ctx_idx.as_deref();
         let active_packs = self.active_dict_packs(res);
@@ -727,7 +740,7 @@ impl ZimeEngine {
         let now_ts = res.now_ts;
         let active_user = self.active_user(res);
         let active_profile = active_user.map(|u| &u.profile);
-        let (_left, _right, ctx_idx) = self.resolve_context(context, res.context);
+        let (_left, _right, ctx_idx) = self.resolve_context(context, res.context, res.emoji);
         let active_ctx = ctx_idx.as_deref();
         let active_packs = self.active_dict_packs(res);
         let win_len = tokens.len().min(6);

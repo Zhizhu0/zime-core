@@ -133,3 +133,121 @@ fn test_s2t_conversion_chars_and_phrases() {
     assert_eq!(to_traditional("以后"), "以後");
     assert_eq!(to_traditional("皇后"), "皇后");
 }
+
+#[test]
+fn test_formatted_preedit_follows_selected_candidate_and_reading_aware_packs() {
+    use zime_core::{DictPackManager, pinyin::syllable_to_id};
+
+    // 1. No-pinyin base dictionary (`<word>\t<weight>`) auto-infers primary syllable paths
+    let base_tsv = "假\tjia\t300000\n数\tshu\t400000\n据\tju\t400000\n先\txian\t500000\n西\txi\t500000\n安\tan\t500000\n西安\txi an\t400000\n发\tfa\t500000\n布\tbu\t400000\n不\tbu\t500000\n了\tle\t500000\n了\tliao\t200000\n发布了\tfa bu le\t168535\n不了\tbu liao\t99999\n不了\tbu le\t38295\n";
+    let no_pinyin_yaml = "---\nname: test_tencent\n...\n假数据\t100\n";
+    let lexicon = Lexicon::from_dict_strs(&[(base_tsv, false), (no_pinyin_yaml, true)], &[], 3000);
+    assert_eq!(lexicon.zh_word_freq("假数据"), Some(100));
+
+    let mut cfg = EngineConfig::default();
+    cfg.channels.shuangpin.enabled = false;
+    cfg.channels.quanpin.enabled = true;
+    cfg.decoder.annotate_mispronunciation = true;
+    let engine = ZimeEngine::new(cfg, lexicon, TrigramLM::new(), None);
+
+    // 2. formatted_preedit_for_candidate updates separators to match highlighted candidate
+    let mut sess = CompositionSession::new(7);
+    let _ = sess.start_mixed("xian", &engine, &DecodeResources::default());
+    let all = sess.all_candidates();
+    let idx_xian = all.iter().position(|c| c.text == "先").expect("先 missing");
+    let idx_xi_an = all.iter().position(|c| c.text == "西安").expect("西安 missing");
+    assert_eq!(sess.formatted_preedit_for_candidate(idx_xian, '\'', None), "xian");
+    assert_eq!(sess.formatted_preedit_for_candidate(idx_xi_an, '\'', None), "xi'an");
+
+    // 3. Explicit-pinyin dict pack (`不了 bu liao`) must NOT boost `不了 bu le`, AND
+    //    `不了` matched via secondary reading `bu le` must auto-annotate as `不了（liao）`.
+    let mut packs = DictPackManager::new();
+    packs
+        .load_pack_from_str(
+            "poly".to_string(),
+            "不了\tbu liao\t45439\n",
+            None,
+            true,
+            3.6,
+            engine.lexicon(),
+            6.0,
+        )
+        .expect("load poly pack");
+    let bu_liao = vec![syllable_to_id("bu").unwrap(), syllable_to_id("liao").unwrap()];
+    let bu_le = vec![syllable_to_id("bu").unwrap(), syllable_to_id("le").unwrap()];
+    assert!(
+        packs
+            .index()
+            .edge_boost_for_reading("不了", &bu_liao, ChannelKind::Quanpin, 6.0)
+            > 0.0
+    );
+    assert_eq!(
+        packs
+            .index()
+            .edge_boost_for_reading("不了", &bu_le, ChannelKind::Quanpin, 6.0),
+        0.0,
+        "Explicit-pinyin pack for `bu liao` must not boost `bu le`"
+    );
+
+    let res = DecodeResources {
+        dict_packs: Some(packs.index()),
+        ..DecodeResources::default()
+    };
+    let cands = engine.decode("fabule", 5, &res);
+    assert_eq!(cands[0].text, "发布了", "Expected 发布了 #1, got {:?}", cands);
+    let fabuliao = cands
+        .iter()
+        .find(|c| c.text == "发不了")
+        .expect("发不了 should appear as secondary candidate");
+    assert_eq!(
+        fabuliao.display_text.as_deref(),
+        Some("发不了（liao）"),
+        "Secondary reading `不了 (bu le)` must annotate standard reading `liao`"
+    );
+}
+
+#[test]
+fn test_exact_full_span_dict_words_not_crowded_out_by_single_char_splices() {
+    let engine = load_readonly_engine();
+    let res = DecodeResources::default();
+
+    // Mixed Quanpin + Shuangpin mode: typing `shitu` (Quanpin) and `uitu` (Xiaohe Shuangpin)
+    // must keep all exact dictionary homophones (including `识图`) on Page 1 ahead of fragmented
+    // single-char splices (`是土`, `是图`, `是吐`, ...).
+    for input in ["shitu", "uitu"] {
+        let mut sess = CompositionSession::new(7);
+        let _ = sess.start_mixed(input, &engine, &res);
+        let page1: Vec<&str> = sess
+            .current_page_candidates()
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(
+            page1[0], "试图",
+            "input `{input}` should keep 试图 at Rank #1, got {page1:?}"
+        );
+        for word in ["使徒", "师徒", "视图", "仕途", "识图"] {
+            assert!(
+                page1.contains(&word),
+                "input `{input}` should recall exact dict word `{word}` on Page 1, got {page1:?}"
+            );
+        }
+    }
+
+    // Pure Quanpin mode: `shitu` must likewise recall `识图` on Page 1.
+    let mut cfg_qp = engine.config().clone();
+    cfg_qp.channels.shuangpin.enabled = false;
+    let engine_qp = engine.with_config(cfg_qp);
+    let mut sess_qp = CompositionSession::new(7);
+    let _ = sess_qp.start_mixed("shitu", &engine_qp, &res);
+    let page1_qp: Vec<&str> = sess_qp
+        .current_page_candidates()
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect();
+    assert_eq!(page1_qp[0], "试图");
+    assert!(
+        page1_qp.contains(&"识图"),
+        "pure Quanpin `shitu` should recall 识图 on Page 1, got {page1_qp:?}"
+    );
+}

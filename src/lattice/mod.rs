@@ -35,6 +35,10 @@ pub struct LatticeEdge {
     /// double-tap collapse, edit-distance-1 English typo); `false` for exact, fuzzy, soft touch,
     /// and trailing-initial completion edges.
     pub is_typo: bool,
+    /// `true` when at least one syllable inside this Shuangpin/Quanpin edge was matched via
+    /// single-initial abbreviation rather than a complete syllable (e.g. `zhu` -> `z`+`hu` = `租户`,
+    /// `mxian` -> `m`+`xian` = `明显`, `duil` -> `dui`+`l` = `对了`, `buyg` -> `bu`+`y`+`g` = `不应该`).
+    pub is_abbr: bool,
 }
 
 impl LatticeEdge {
@@ -116,6 +120,28 @@ pub(super) fn single_char_reading_log_prob(word: &str, syl_freq: u64, lexicon: &
         return 0.0;
     }
     ((syl_freq as f64) / (max_freq as f64)).ln().max(-10.0)
+}
+
+/// Reading prior for multi-char polyphonic words when the base lexicon contains both a dominant
+/// standard reading and a much lower-frequency secondary/colloquial reading (e.g. `不了` at
+/// `bu liao` 99999 vs `bu le` 38295). Equal-weight legitimate polyphones (`ratio >= 0.5`) stay 0.0.
+#[inline]
+pub(super) fn multi_char_reading_log_prob(word: &str, syl_freq: u64, lexicon: &Lexicon) -> f64 {
+    if syl_freq == 0 {
+        return 0.0;
+    }
+    let Some(max_freq) = lexicon.zh_word_freq(word) else {
+        return 0.0;
+    };
+    if max_freq <= syl_freq {
+        return 0.0;
+    }
+    let ratio = (syl_freq as f64) / (max_freq as f64);
+    if ratio >= 0.5 {
+        0.0
+    } else {
+        ratio.ln().max(-3.5)
+    }
 }
 
 #[inline]
@@ -316,6 +342,7 @@ pub fn build_lattice_from_tokens_at(
                 reading_log_prob: 0.0,
                 typo_score: 0.0,
                 is_typo: false,
+                is_abbr: false,
             }];
             continue;
         }

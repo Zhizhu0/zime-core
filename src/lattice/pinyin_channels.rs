@@ -1,7 +1,7 @@
 use super::other_channels::emit_symbol_edges;
 use super::{
-    chinese_char_ids, context_zh_lm_key, dedup_edges, single_char_reading_log_prob,
-    LatticeBuildCtx, LatticeEdge,
+    chinese_char_ids, context_zh_lm_key, dedup_edges, multi_char_reading_log_prob,
+    single_char_reading_log_prob, LatticeBuildCtx, LatticeEdge,
 };
 use crate::config::{ChannelKind, EngineConfig};
 use crate::input::{InputToken, KeyboardLayout, ResolvedToken};
@@ -443,6 +443,7 @@ pub fn collect_start_single_char_edges(
                             reading_log_prob: rlp,
                             typo_score: pen,
                             is_typo: is_hard_typo,
+                            is_abbr: false,
                         });
                     }
                 }
@@ -490,6 +491,7 @@ pub fn collect_start_single_char_edges(
                             reading_log_prob: rlp,
                             typo_score: pen,
                             is_typo: is_hard_typo,
+                            is_abbr: false,
                         });
                     }
                 }
@@ -541,6 +543,7 @@ pub fn collect_start_single_char_edges(
                     reading_log_prob: 0.0,
                     typo_score: sp,
                     is_typo: false,
+                    is_abbr: false,
                 });
             }
         }
@@ -677,6 +680,7 @@ fn emit_single_initial_edges(
             reading_log_prob: rlp,
             typo_score: base_penalty + sp,
             is_typo: false,
+            is_abbr: false,
         });
     }
 }
@@ -692,6 +696,7 @@ fn emit_trie_node_words(
     end: usize,
     depth: usize,
     typos_used: usize,
+    is_abbr: bool,
     typo_score: f64,
     syl_path: &[u16],
     syl_lens: &[u8],
@@ -710,7 +715,7 @@ fn emit_trie_node_words(
         let rlp = if depth == 1 {
             single_char_reading_log_prob(entry.word, entry.freq, ctx.lexicon)
         } else {
-            0.0
+            multi_char_reading_log_prob(entry.word, entry.freq, ctx.lexicon)
         };
         out.push(LatticeEdge {
             start,
@@ -730,6 +735,7 @@ fn emit_trie_node_words(
             reading_log_prob: rlp,
             typo_score,
             is_typo: typos_used > 0,
+            is_abbr,
         });
     };
 
@@ -841,6 +847,7 @@ fn dfs_shuangpin(
             pos,
             depth,
             typos_used,
+            false,
             typo_score,
             syl_path,
             syl_lens,
@@ -911,6 +918,7 @@ fn dfs_shuangpin(
                             reading_log_prob: 0.0,
                             typo_score: typo_score + partial_pen + sp,
                             is_typo: false,
+                            is_abbr: true,
                         });
                     }
                     // Also keep user-learned / context words in trailing-initial completion
@@ -946,6 +954,7 @@ fn dfs_shuangpin(
                                     reading_log_prob: 0.0,
                                     typo_score: typo_score + partial_pen + sp,
                                     is_typo: false,
+                                    is_abbr: true,
                                 });
                             }
                         }
@@ -999,6 +1008,7 @@ fn dfs_shuangpin(
                                     reading_log_prob: 0.0,
                                     typo_score: typo_score - 2.4,
                                     is_typo: false,
+                                    is_abbr: true,
                                 });
                             }
                             syl_lens.pop();
@@ -1138,6 +1148,7 @@ fn dfs_dynamic_shuangpin(
                 reading_log_prob: 0.0,
                 typo_score,
                 is_typo: typos_used > 0,
+                is_abbr: false,
             });
         }
     }
@@ -1194,6 +1205,7 @@ fn dfs_dynamic_shuangpin(
                             reading_log_prob: 0.0,
                             typo_score: typo_score - 1.2 + sp,
                             is_typo: false,
+                            is_abbr: true,
                         });
                     }
                     syl_lens.pop();
@@ -1297,6 +1309,7 @@ fn dfs_dynamic_quanpin(
                 reading_log_prob: 0.0,
                 typo_score,
                 is_typo: typos_used > 0,
+                is_abbr: false,
             });
         }
     }
@@ -1356,6 +1369,7 @@ fn dfs_dynamic_quanpin(
                             reading_log_prob: 0.0,
                             typo_score: typo_score - 1.2 + sp,
                             is_typo: false,
+                            is_abbr: true,
                         });
                     }
                     syl_lens.pop();
@@ -1586,6 +1600,7 @@ fn match_exact_shuangpin_slice(
                 reading_log_prob: 0.0,
                 typo_score: penalty,
                 is_typo: true,
+                is_abbr: false,
             });
         }
         return;
@@ -1657,6 +1672,7 @@ fn dfs_quanpin(
             pos,
             depth,
             typos_used,
+            abbr_used > 0,
             typo_score,
             syl_path,
             syl_lens,
@@ -1941,6 +1957,7 @@ fn match_exact_quanpin_slice(
                     reading_log_prob: 0.0,
                     typo_score: penalty,
                     is_typo: true,
+                    is_abbr: false,
                 });
             }
         }

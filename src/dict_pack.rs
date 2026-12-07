@@ -117,8 +117,13 @@ pub struct DictPackIndex {
     /// Jianpin lookup for Chinese pack entries (length 2..=8).
     pub zh_jianpin: HashMap<String, Vec<String>>,
     pub max_zh_jianpin_len: usize,
-    /// Chinese surface -> normalized capped boost.
+    /// Chinese surface -> normalized capped boost (union of explicit-reading and unconstrained entries).
     pub zh_boost: HashMap<String, f64>,
+    /// Explicit-pinyin Chinese pack boost keyed by `(word, syllable_ids)` so polyphone packs
+    /// (e.g. `不了 -> bu liao`) NEVER boost unrelated/mispronounced readings (`不了 -> bu le`).
+    pub zh_reading_boost: HashMap<(String, Vec<u16>), f64>,
+    /// Word-level Chinese pack boost for entries loaded WITHOUT an explicit pinyin column.
+    pub zh_unconstrained_boost: HashMap<String, f64>,
     /// Characters referenced by pack entries so base-lexicon truncation never drops rare domain chars.
     pub protected_chars: HashSet<char>,
     /// Compact lowercase ASCII key -> `(surface, boost)` variants (e.g. `"vibecoding"` -> `"Vibe Coding"`).
@@ -153,6 +158,15 @@ impl DictPackIndex {
         }
         self.zh_display_word.get(word).map(|s| s.as_str())
     }
+    /// Returns true if an active pack explicitly declared `(word, syl_ids)` as a valid reading.
+    #[inline]
+    pub fn has_explicit_reading(&self, word: &str, syl_ids: &[u16]) -> bool {
+        !syl_ids.is_empty()
+            && self
+                .zh_reading_boost
+                .contains_key(&(word.to_string(), syl_ids.to_vec()))
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.zh_trie.is_empty()
@@ -170,17 +184,49 @@ impl DictPackIndex {
     /// 3. Short-token / Jianpin hijack guard scales down 1-char Chinese, 2-letter English, and Jianpin edges.
     #[inline]
     pub fn edge_boost(&self, text: &str, channel: ChannelKind, max_boost: f64) -> f64 {
+        self.edge_boost_for_reading(text, &[], channel, max_boost)
+    }
+
+    /// Reading-aware variant of `edge_boost`: when `syl_ids` is non-empty for a Shuangpin/Quanpin
+    /// Chinese edge, explicit-pinyin pack entries (such as `polyphone_fixes`) only boost edges
+    /// whose matched syllables match the declared reading.
+    #[inline]
+    pub fn edge_boost_for_reading(
+        &self,
+        text: &str,
+        syl_ids: &[u16],
+        channel: ChannelKind,
+        max_boost: f64,
+    ) -> f64 {
         if self.is_empty() || max_boost <= 0.0 {
             return 0.0;
         }
         let raw = match channel {
             ChannelKind::Shuangpin | ChannelKind::Quanpin => {
-                let b = self
-                    .zh_boost
-                    .get(text)
-                    .copied()
-                    .or_else(|| self.mixed_boost.get(text).copied())
-                    .unwrap_or(0.0);
+                let b = if !syl_ids.is_empty() {
+                    let rb = self
+                        .zh_reading_boost
+                        .get(&(text.to_string(), syl_ids.to_vec()))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let ub = self
+                        .zh_unconstrained_boost
+                        .get(text)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let best_zh = rb.max(ub);
+                    if best_zh > 0.0 {
+                        best_zh
+                    } else {
+                        self.mixed_boost.get(text).copied().unwrap_or(0.0)
+                    }
+                } else {
+                    self.zh_boost
+                        .get(text)
+                        .copied()
+                        .or_else(|| self.mixed_boost.get(text).copied())
+                        .unwrap_or(0.0)
+                };
                 if b <= 0.0 {
                     0.0
                 } else if text.chars().count() <= 1 {
@@ -499,6 +545,23 @@ impl DictPackManager {
                                 *v = (v.max(entry_boost) + multi_pack_bonus).min(cap);
                             })
                             .or_insert(entry_boost);
+                        if entry.pinyin.is_some() {
+                            for syl_path in &paths {
+                                idx.zh_reading_boost
+                                    .entry((entry.word.clone(), syl_path.clone()))
+                                    .and_modify(|v| {
+                                        *v = (v.max(entry_boost) + multi_pack_bonus).min(cap);
+                                    })
+                                    .or_insert(entry_boost);
+                            }
+                        } else {
+                            idx.zh_unconstrained_boost
+                                .entry(entry.word.clone())
+                                .and_modify(|v| {
+                                    *v = (v.max(entry_boost) + multi_pack_bonus).min(cap);
+                                })
+                                .or_insert(entry_boost);
+                        }
                     }
                     EntryKind::PureEnglish => {
                         let key = normalize_ascii_key(&entry.word);

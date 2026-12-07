@@ -87,6 +87,7 @@ pub(super) fn emit_jianpin_at(
                             reading_log_prob: 0.0,
                             typo_score: *sc,
                             is_typo: false,
+                            is_abbr: false,
                         });
                     });
                 if let Some(user) = ctx.user {
@@ -111,6 +112,7 @@ pub(super) fn emit_jianpin_at(
                             reading_log_prob: 0.0,
                             typo_score: *sc,
                             is_typo: false,
+                            is_abbr: false,
                         });
                     });
                 }
@@ -160,6 +162,7 @@ pub(super) fn emit_jianpin_at(
                                 reading_log_prob: 0.0,
                                 typo_score: *sc,
                                 is_typo: false,
+                            is_abbr: false,
                             });
                         }
                     }
@@ -184,6 +187,7 @@ pub(super) fn emit_jianpin_at(
                                 reading_log_prob: 0.0,
                                 typo_score: *sc,
                                 is_typo: false,
+                            is_abbr: false,
                             });
                         }
                     }
@@ -291,6 +295,7 @@ pub(super) fn emit_number_at(
                 reading_log_prob: 0.0,
                 typo_score: *sc + lmap_pen,
                 is_typo: false,
+                            is_abbr: false,
             });
         }
         partials = sorted;
@@ -426,6 +431,7 @@ pub(super) fn emit_english_at(
                             reading_log_prob: 0.0,
                             typo_score: *sc + case_pen + lower_short_pen,
                             is_typo: false,
+                            is_abbr: false,
                         });
                     }
                 }
@@ -476,6 +482,7 @@ pub(super) fn emit_english_at(
                             reading_log_prob: 0.0,
                             typo_score: *sc + case_pen + short_en_guard,
                             is_typo: false,
+                            is_abbr: false,
                         });
                     }
                 }
@@ -506,6 +513,7 @@ pub(super) fn emit_english_at(
                             reading_log_prob: 0.0,
                             typo_score: *sc + case_pen + short_en_guard,
                             is_typo: false,
+                            is_abbr: false,
                         });
                     }
                 }
@@ -524,6 +532,7 @@ pub(super) fn emit_english_at(
                         reading_log_prob: 0.0,
                         typo_score: *sc,
                         is_typo: false,
+                            is_abbr: false,
                     });
                 }
             }
@@ -596,6 +605,11 @@ pub(super) fn emit_overlay_phrases_at(
             }
         }
     }
+    if let Some(user) = ctx.user {
+        if !user.mixed_phrases.is_empty() {
+            emit_context_mixed_phrase_edges(ctx, i, &user.mixed_phrases, None, true, out);
+        }
+    }
 }
 
 pub(super) fn emit_symbol_at(
@@ -655,6 +669,7 @@ pub(super) fn emit_raw_fallback_at(
         reading_log_prob: 0.0,
         typo_score: 0.0,
         is_typo: false,
+                            is_abbr: false,
     });
 }
 
@@ -698,6 +713,7 @@ pub(super) fn emit_symbol_edges(
             reading_log_prob: 0.0,
             typo_score: spatial_score,
             is_typo: false,
+                            is_abbr: false,
         });
     }
 }
@@ -877,6 +893,7 @@ fn emit_english_typo_edges(
             reading_log_prob: 0.0,
             typo_score: pen,
             is_typo: true,
+            is_abbr: false,
         });
     }
 }
@@ -925,6 +942,7 @@ fn emit_literal_token_edges(
                         reading_log_prob: 0.0,
                         typo_score: 0.0,
                         is_typo: false,
+                            is_abbr: false,
                     });
                 }
             }
@@ -1071,6 +1089,7 @@ fn emit_context_mixed_phrase_edges(
                 reading_log_prob: 0.0,
                 typo_score: extra_pen,
                 is_typo: false,
+                            is_abbr: false,
             });
         }
     };
@@ -1327,6 +1346,7 @@ pub(super) fn emit_user_prefix_completions_at(
             reading_log_prob: 0.0,
             typo_score,
             is_typo: false,
+                            is_abbr: false,
         });
     }
 }

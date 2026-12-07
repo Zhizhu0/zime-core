@@ -1,10 +1,11 @@
 use super::text::{
-    compile_mixed_phrase, en_doc_len_scale, en_hotword_len_scale, is_cjk_char,
+    compile_mixed_phrase_with_emoji, en_doc_len_scale, en_hotword_len_scale, is_cjk_char,
     is_code_compound_char, is_code_connector, is_context_space, is_en_stopword,
     is_opt_mixed_symbol, is_title_en_word, norm_ngram_char, normalize_ascii_key, record_en_token,
     split_camel_case, upsert_surface_variant,
 };
 use super::{ContextConfig, ContextIndex};
+use crate::emoji::EmojiMapper;
 use crate::lexicon::Lexicon;
 use crate::lm::FxHashMap;
 use crate::t2s;
@@ -74,6 +75,16 @@ impl ContextIndex {
     /// Register a space-preserving mixed-script / alphanumeric phrase (e.g. `"Gemini 4 Neon"`,
     /// `"Rust 引擎"`, `"學習交流 2 群"`) for dynamic keystroke matching in the Lattice.
     pub(super) fn add_mixed_phrase(&mut self, surface: &str, boost: f64, lexicon: &Lexicon) {
+        self.add_mixed_phrase_with_emoji(surface, boost, lexicon, None);
+    }
+
+    pub(super) fn add_mixed_phrase_with_emoji(
+        &mut self,
+        surface: &str,
+        boost: f64,
+        lexicon: &Lexicon,
+        emoji: Option<&EmojiMapper>,
+    ) {
         if self.mixed_phrases.len() >= 128 {
             return;
         }
@@ -83,7 +94,7 @@ impl ContextIndex {
             }
             return;
         }
-        let Some(phrase) = compile_mixed_phrase(surface, boost, lexicon) else {
+        let Some(phrase) = compile_mixed_phrase_with_emoji(surface, boost, lexicon, emoji) else {
             return;
         };
         if phrase.has_cjk {
@@ -313,6 +324,16 @@ impl ContextIndex {
     /// Merge explicit frontend hotwords (high priority) into this index.
     /// Preserves original spaces, English casing, and Traditional Chinese surface forms!
     pub fn ingest_hotwords(&mut self, hotwords: &[String], lexicon: &Lexicon, cfg: &ContextConfig) {
+        self.ingest_hotwords_with_emoji(hotwords, lexicon, None, cfg);
+    }
+
+    pub fn ingest_hotwords_with_emoji(
+        &mut self,
+        hotwords: &[String],
+        lexicon: &Lexicon,
+        emoji: Option<&EmojiMapper>,
+        cfg: &ContextConfig,
+    ) {
         for raw in hotwords {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -320,6 +341,16 @@ impl ContextIndex {
             }
             self.hotword_count += 1;
             self.ingest_page_char_ngrams(trimmed, 2);
+
+            if let Some(em) = emoji.filter(|e| !e.is_empty()) {
+                let hchars: Vec<char> = trimmed.chars().collect();
+                let has_em = (0..hchars.len()).any(|idx| em.emoji_cluster_at(&hchars, idx).is_some());
+                if has_em {
+                    let boost = (cfg.hotword_boost + 3.0).min(cfg.max_boost_per_edge + 4.0);
+                    self.add_mixed_phrase_with_emoji(trimmed, boost, lexicon, Some(em));
+                    self.extract_doc_emoji_phrases(&hchars, lexicon, em, cfg);
+                }
+            }
 
             let is_ascii_alpha_or_space = trimmed
                 .chars()
@@ -558,6 +589,16 @@ impl ContextIndex {
     /// Extracts Chinese dictionary words, non-stopword Chinese char bigrams (for OOV names/terms),
     /// English & code identifiers (splitting camelCase / snake_case), and numbers.
     pub fn ingest_document(&mut self, text: &str, lexicon: &Lexicon, cfg: &ContextConfig) {
+        self.ingest_document_with_emoji(text, lexicon, None, cfg);
+    }
+
+    pub fn ingest_document_with_emoji(
+        &mut self,
+        text: &str,
+        lexicon: &Lexicon,
+        emoji: Option<&EmojiMapper>,
+        cfg: &ContextConfig,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -566,8 +607,80 @@ impl ContextIndex {
         self.source_chars += chars.len();
 
         self.extract_doc_compound_tokens(&chars, lexicon, cfg);
+        if let Some(em) = emoji.filter(|e| !e.is_empty()) {
+            self.extract_doc_emoji_phrases(&chars, lexicon, em, cfg);
+        }
         let counts = scan_doc_counts(&chars, lexicon);
         self.apply_doc_counts(counts, lexicon, cfg);
+    }
+
+    /// Extract adjacent CJK/ASCII + Emoji phrases from page text (e.g. `斗⬆️`, `big🥚`, `牛🍺`,
+    /// `❤️中国`) using reverse lookup from `EmojiMapper`, indexing them into `mixed_phrases`
+    /// so they only appear when actually present in context (never polluting normal typing).
+    fn extract_doc_emoji_phrases(
+        &mut self,
+        chars: &[char],
+        lexicon: &Lexicon,
+        emoji: &EmojiMapper,
+        cfg: &ContextConfig,
+    ) {
+        let cn = chars.len();
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut i = 0usize;
+        while i < cn {
+            if let Some((em_len, em_surface)) = emoji.emoji_cluster_at(chars, i) {
+                // 1. Left-adjacent CJK (1-char always, plus 2-char if dictionary word or non-stopword)
+                if i > 0 && is_cjk_char(chars[i - 1]) {
+                    let s1: String = format!("{}{}", chars[i - 1], em_surface);
+                    *counts.entry(s1).or_insert(0) += 1;
+                    if i >= 2 && is_cjk_char(chars[i - 2]) {
+                        let p2_orig: String = chars[i - 2..i].iter().collect();
+                        let p2_simp = t2s::to_simplified(&p2_orig);
+                        if lexicon.contains_zh_word(&p2_simp)
+                            || (!lexicon.is_high_freq_stop_char(chars[i - 2])
+                                && !lexicon.is_high_freq_stop_char(chars[i - 1]))
+                        {
+                            let s2 = format!("{}{}", p2_orig, em_surface);
+                            *counts.entry(s2).or_insert(0) += 1;
+                        }
+                    }
+                } else if i > 0 && chars[i - 1].is_ascii_alphabetic() {
+                    // 2. Left-adjacent ASCII word (e.g. `big🥚`)
+                    let mut start = i - 1;
+                    while start > 0 && chars[start - 1].is_ascii_alphabetic() {
+                        start -= 1;
+                    }
+                    let wlen = i - start;
+                    if (2..=12).contains(&wlen) {
+                        let prefix: String = chars[start..i].iter().collect();
+                        let surface = format!("{}{}", prefix, em_surface);
+                        *counts.entry(surface).or_insert(0) += 1;
+                    }
+                }
+                // 3. Right-adjacent CJK (e.g. `❤️中国`, `🔥了`)
+                let after = i + em_len;
+                if after < cn && is_cjk_char(chars[after]) {
+                    let s1 = format!("{}{}", em_surface, chars[after]);
+                    *counts.entry(s1).or_insert(0) += 1;
+                    if after + 1 < cn && is_cjk_char(chars[after + 1]) {
+                        let r2_orig: String = chars[after..after + 2].iter().collect();
+                        let r2_simp = t2s::to_simplified(&r2_orig);
+                        if lexicon.contains_zh_word(&r2_simp) {
+                            let s2 = format!("{}{}", em_surface, r2_orig);
+                            *counts.entry(s2).or_insert(0) += 1;
+                        }
+                    }
+                }
+                i += em_len;
+            } else {
+                i += 1;
+            }
+        }
+        for (surface, cnt) in counts {
+            let tf_mult = (1.0 + 0.55 * (cnt as f64).ln()).min(2.2);
+            let boost = (cfg.doc_word_boost * tf_mult + 3.5).min(cfg.max_boost_per_edge + 4.0);
+            self.add_mixed_phrase_with_emoji(&surface, boost, lexicon, Some(emoji));
+        }
     }
 
     /// Extract compound code/path/symbol tokens (`src/context.rs`, `zime-core`,

@@ -1,3 +1,4 @@
+use crate::context::{MixedAtom, MixedPhrase};
 use crate::lexicon::{
     sort_cap_normalize, upsert_word, ArenaTrieNode, Lexicon, SyllableTrie, TrieView, WordEntry,
     WordRef,
@@ -59,6 +60,27 @@ pub struct UserEnWord {
     pub count: DecayedCount,
 }
 
+/// Single keystroke-matching atom inside a user-composed mixed/symbol/emoji phrase
+/// (e.g. `big🥚` = `[Literal("big"), Pinyin(dan)]`, `斗⬆️` = `[Pinyin(dou), Pinyin(shang)]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "k", content = "v", rename_all = "snake_case")]
+pub enum UserPhraseAtom {
+    /// Lowercase ASCII literal keys (e.g. `"big"`, `";"`, `"+"`)
+    Literal(String),
+    /// Single ASCII digit ('0'..='9')
+    Digit(char),
+    /// Pinyin syllable ID (matches both active Shuangpin and Quanpin)
+    Pinyin(u16),
+}
+
+/// User-learned custom phrase containing symbols/emojis or mixed scripts (e.g. `big🥚`, `斗⬆️`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserCustomPhrase {
+    pub surface: String,
+    pub atoms: Vec<UserPhraseAtom>,
+    pub count: DecayedCount,
+}
+
 /// Persistent User Dictionary + Personalized Exponential Time-Decaying 1/2/3-gram Language Model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
@@ -76,6 +98,9 @@ pub struct UserProfile {
     /// explicit short-code/Jianpin preferences (`yg` -> `应该`).
     #[serde(default)]
     pub code_prefs: HashMap<String, DecayedCount>,
+    /// User-composed mixed/symbol/emoji phrases (e.g. `big🥚`, `斗⬆️`, `牛🍺`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_phrases: Vec<UserCustomPhrase>,
 }
 
 impl Default for UserProfile {
@@ -88,6 +113,7 @@ impl Default for UserProfile {
             bigrams: HashMap::new(),
             trigrams: HashMap::new(),
             code_prefs: HashMap::new(),
+            custom_phrases: Vec::new(),
         }
     }
 }
@@ -183,6 +209,86 @@ impl UserProfile {
             });
         }
         self.reinforce_unigram(word, delta, now_ts);
+    }
+
+    pub fn add_or_boost_custom_phrase(
+        &mut self,
+        surface: &str,
+        atoms: Vec<UserPhraseAtom>,
+        delta: f64,
+        now_ts: u64,
+    ) {
+        if surface.is_empty() || atoms.len() < 2 || atoms.len() > 20 {
+            return;
+        }
+        let vhl = self.vocab_half_life_secs();
+        if let Some(existing) = self
+            .custom_phrases
+            .iter_mut()
+            .find(|p| p.surface == surface && p.atoms == atoms)
+        {
+            existing.count.reinforce(delta, now_ts, vhl);
+        } else {
+            if self.custom_phrases.len() >= 512 {
+                if let Some((min_idx, _)) = self
+                    .custom_phrases
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| {
+                        a.1.count
+                            .value_at(now_ts, vhl)
+                            .total_cmp(&b.1.count.value_at(now_ts, vhl))
+                    })
+                {
+                    self.custom_phrases.remove(min_idx);
+                }
+            }
+            self.custom_phrases.push(UserCustomPhrase {
+                surface: surface.to_string(),
+                atoms,
+                count: DecayedCount::new(delta, now_ts),
+            });
+        }
+        self.reinforce_unigram(surface, delta, now_ts);
+    }
+
+    pub fn reinforce_existing_custom_phrase(
+        &mut self,
+        surface: &str,
+        delta: f64,
+        now_ts: u64,
+    ) -> bool {
+        let vhl = self.vocab_half_life_secs();
+        let mut matched = false;
+        for p in &mut self.custom_phrases {
+            if p.surface == surface {
+                p.count.reinforce(delta, now_ts, vhl);
+                matched = true;
+            }
+        }
+        matched
+    }
+
+    #[inline]
+    pub fn custom_phrase_bonus(&self, surface: &str, now_ts: u64) -> f64 {
+        if self.custom_phrases.is_empty() {
+            return 0.0;
+        }
+        let vhl = self.vocab_half_life_secs();
+        self.custom_phrases
+            .iter()
+            .filter(|p| p.surface == surface)
+            .map(|p| {
+                let pw = p.count.value_at(now_ts, vhl);
+                let floor = 0.55 * (1.0 + p.count.commits as f64).ln();
+                let eff = pw.max(floor);
+                if eff > 0.0 {
+                    2.6 * (1.0 + eff).ln()
+                } else {
+                    0.0
+                }
+            })
+            .fold(0.0_f64, f64::max)
     }
 
     pub fn add_or_boost_en_word(&mut self, word: &str, delta: f64, now_ts: u64) {
@@ -339,12 +445,24 @@ impl UserProfile {
 
         let is_single_char = curr.chars().count() == 1;
         let (eff_uni_weight, eff_bi_weight, eff_tri_weight, eff_max_boost) = if is_single_char {
-            (
-                uni_weight * 0.20,
-                bi_weight * 0.55,
-                tri_weight * 0.65,
-                max_boost.min(3.0),
-            )
+            if is_subspan {
+                // Single-char sub-spans inside a multi-segment split (`有`+`一`+`中`) execute
+                // once per character; keep their per-edge ceiling proportional to a single
+                // character's share so 3 fragmented chars cannot out-stack a cohesive word.
+                (
+                    uni_weight * 0.20,
+                    bi_weight * 0.30,
+                    tri_weight * 0.35,
+                    max_boost.min(1.5),
+                )
+            } else {
+                (
+                    uni_weight * 0.20,
+                    bi_weight * 0.55,
+                    tri_weight * 0.65,
+                    max_boost.min(3.0),
+                )
+            }
         } else {
             (uni_weight * 1.15, bi_weight, tri_weight, max_boost)
         };
@@ -370,8 +488,13 @@ impl UserProfile {
         };
 
         let mut uni_term = eff_uni_weight * (1.0 + u).ln();
-        if is_subspan && phrase_bonus <= 0.0 {
-            let sub_cap = if is_single_char { 0.80 } else { 1.25 };
+        if is_subspan && phrase_bonus < 1.0 {
+            // Single-char sub-spans (`不`, `的`, `加`, `早`) already carry massive base-LM unigram
+            // priors; capping their unconditioned user unigram boost tightly (0.15) prevents
+            // fragmented splits (`不+充`, `加+数据`, `早+一个`, `觉+的`) from hijacking cohesive
+            // multi-character dictionary words, while preserving full personalized bigrams/trigrams
+            // and full standalone single-character boosts.
+            let sub_cap = if is_single_char { 0.15 } else { 1.10 };
             uni_term = uni_term.min(sub_cap);
         }
 
@@ -382,18 +505,61 @@ impl UserProfile {
         raw.min(eff_max_boost)
     }
 
-    /// Record a keystroke-conditioned selection (`raw_code` -> `word`, e.g. `yg` -> `应该`).
+    /// Record a keystroke-conditioned selection (`raw_code` -> `word`, e.g. `yg` -> `应该`),
+    /// gently decaying competing words previously bound to the exact same `raw_code` so
+    /// switching preference (e.g. `基米豆` -> `基米斗` on `jimidou`) converges quickly even
+    /// under strong page-context competition.
     pub fn record_code_pref(&mut self, raw_code: &str, word: &str, delta: f64, now_ts: u64) {
         let code = raw_code.trim().to_ascii_lowercase();
         if code.len() < 2 || code.len() > 24 || word.is_empty() {
             return;
         }
         let hl = self.half_life_secs();
-        let key = format!("{}\t{}", code, word);
+        let prefix = format!("{}\t", code);
+        let key = format!("{}{}", prefix, word);
+        for (existing_key, cnt) in &mut self.code_prefs {
+            if existing_key.starts_with(&prefix) && existing_key != &key {
+                let decayed = cnt.value_at(now_ts, hl) * 0.72;
+                cnt.weight = decayed;
+                cnt.last_ts = now_ts;
+            }
+        }
         self.code_prefs
             .entry(key)
             .and_modify(|c| c.reinforce(delta, now_ts, hl))
             .or_insert_with(|| DecayedCount::new(delta, now_ts));
+    }
+
+    /// Time-decayed raw weight for `(raw_code, word)` (0.0 if absent).
+    #[inline]
+    pub fn code_pref_weight(&self, raw_code: &str, word: &str, now_ts: u64) -> f64 {
+        if self.code_prefs.is_empty() || raw_code.len() < 2 || raw_code.len() > 24 {
+            return 0.0;
+        }
+        let key = format!("{}\t{}", raw_code.to_ascii_lowercase(), word);
+        self.code_prefs
+            .get(&key)
+            .map(|c| c.value_at(now_ts, self.half_life_secs()))
+            .unwrap_or(0.0)
+    }
+
+    /// Highest decayed `code_pref` weight among all words bound to `raw_code`.
+    pub fn max_code_pref_weight(&self, raw_code: &str, now_ts: u64) -> f64 {
+        if self.code_prefs.is_empty() || raw_code.len() < 2 || raw_code.len() > 24 {
+            return 0.0;
+        }
+        let hl = self.half_life_secs();
+        let prefix = format!("{}\t", raw_code.to_ascii_lowercase());
+        let mut best = 0.0_f64;
+        for (k, c) in &self.code_prefs {
+            if k.starts_with(&prefix) {
+                let v = c.value_at(now_ts, hl);
+                if v > best {
+                    best = v;
+                }
+            }
+        }
+        best
     }
 
     /// Time-decayed boost for selecting `word` specifically when typing `raw_code`.
@@ -406,14 +572,7 @@ impl UserProfile {
         weight: f64,
         max_boost: f64,
     ) -> f64 {
-        if self.code_prefs.is_empty() || raw_code.len() < 2 || raw_code.len() > 24 {
-            return 0.0;
-        }
-        let key = format!("{}\t{}", raw_code.to_ascii_lowercase(), word);
-        let Some(c) = self.code_prefs.get(&key) else {
-            return 0.0;
-        };
-        let v = c.value_at(now_ts, self.half_life_secs());
+        let v = self.code_pref_weight(raw_code, word, now_ts);
         if v <= 0.0 {
             return 0.0;
         }
@@ -607,6 +766,7 @@ impl UserProfile {
     pub fn is_empty(&self) -> bool {
         self.zh_words.is_empty()
             && self.en_words.is_empty()
+            && self.custom_phrases.is_empty()
             && self.unigrams.is_empty()
             && self.bigrams.is_empty()
             && self.trigrams.is_empty()
@@ -629,6 +789,8 @@ pub struct UserLexiconView {
     pub en_typo_buckets: HashMap<(u8, u8, u8), Vec<u32>>,
     pub max_jianpin_len: usize,
     pub max_en_len: usize,
+    /// Compiled user custom mixed/symbol/emoji phrases (e.g. `big🥚`, `斗⬆️`).
+    pub mixed_phrases: Vec<MixedPhrase>,
 }
 
 impl Default for UserLexiconView {
@@ -646,6 +808,7 @@ impl Default for UserLexiconView {
             en_typo_buckets: HashMap::new(),
             max_jianpin_len: 0,
             max_en_len: 0,
+            mixed_phrases: Vec::new(),
         }
     }
 }
@@ -733,6 +896,44 @@ impl UserLexiconView {
                     .entry((len as u8, bytes[0], bytes[len - 1]))
                     .or_default()
                     .push(idx);
+            }
+        }
+
+        // Compile user custom mixed/symbol/emoji phrases (`big🥚`, `斗⬆️`)
+        for cp in &view.profile.custom_phrases {
+            if cp.surface.is_empty() || cp.atoms.len() < 2 {
+                continue;
+            }
+            let mut atoms = Vec::with_capacity(cp.atoms.len());
+            let mut has_cjk = false;
+            for a in &cp.atoms {
+                match a {
+                    UserPhraseAtom::Literal(s) => {
+                        if !s.is_empty() {
+                            atoms.push(MixedAtom::AsciiAlpha(s.to_ascii_lowercase()));
+                        }
+                    }
+                    UserPhraseAtom::Digit(d) => atoms.push(MixedAtom::Digit(*d)),
+                    UserPhraseAtom::Pinyin(sid) => {
+                        has_cjk = true;
+                        atoms.push(MixedAtom::ZhChar([*sid, 0, 0], 1));
+                    }
+                }
+            }
+            if atoms.len() >= 2 {
+                let lm_text: String = cp
+                    .surface
+                    .chars()
+                    .filter(|&c| crate::context::is_cjk_char(c))
+                    .map(crate::t2s::to_simplified_char)
+                    .collect();
+                view.mixed_phrases.push(MixedPhrase {
+                    surface: cp.surface.clone(),
+                    has_cjk,
+                    lm_text,
+                    atoms,
+                    boost: 0.0,
+                });
             }
         }
 

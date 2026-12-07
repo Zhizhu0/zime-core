@@ -274,6 +274,19 @@ impl ContextIndex {
         lexicon: &Lexicon,
         cfg: &ContextConfig,
     ) {
+        self.ingest_incremental_with_emoji(new_text, new_hotwords, lexicon, None, cfg);
+    }
+
+    /// Incrementally ingest newly discovered page text / hotwords, optionally resolving
+    /// emoji/symbol-mixed phrases (e.g. `斗⬆️`, `big🥚`) via `emoji`.
+    pub fn ingest_incremental_with_emoji(
+        &mut self,
+        new_text: &str,
+        new_hotwords: &[String],
+        lexicon: &Lexicon,
+        emoji: Option<&crate::emoji::EmojiMapper>,
+        cfg: &ContextConfig,
+    ) {
         if !cfg.enabled {
             return;
         }
@@ -281,10 +294,10 @@ impl ContextIndex {
             self.stop_chars = lexicon.high_freq_chars().clone();
         }
         if !new_text.is_empty() {
-            self.ingest_document(new_text, lexicon, cfg);
+            self.ingest_document_with_emoji(new_text, lexicon, emoji, cfg);
         }
         if !new_hotwords.is_empty() {
-            self.ingest_hotwords(new_hotwords, lexicon, cfg);
+            self.ingest_hotwords_with_emoji(new_hotwords, lexicon, emoji, cfg);
         }
     }
 
@@ -295,16 +308,28 @@ impl ContextIndex {
         lexicon: &Lexicon,
         cfg: &ContextConfig,
     ) -> Self {
+        Self::build_with_emoji(page_text, hotwords, lexicon, None, cfg)
+    }
+
+    /// Build a `ContextIndex` with optional reverse-emoji resolution for context phrases
+    /// containing emojis/symbols (e.g. `斗⬆️` -> `dzuh` / `doushang`, `big🥚` -> `bigdj` / `bigdan`).
+    pub fn build_with_emoji(
+        page_text: &str,
+        hotwords: &[String],
+        lexicon: &Lexicon,
+        emoji: Option<&crate::emoji::EmojiMapper>,
+        cfg: &ContextConfig,
+    ) -> Self {
         let mut idx = Self::default();
         if !cfg.enabled {
             return idx;
         }
         idx.stop_chars = lexicon.high_freq_chars().clone();
         if !page_text.is_empty() {
-            idx.ingest_document(page_text, lexicon, cfg);
+            idx.ingest_document_with_emoji(page_text, lexicon, emoji, cfg);
         }
         if !hotwords.is_empty() {
-            idx.ingest_hotwords(hotwords, lexicon, cfg);
+            idx.ingest_hotwords_with_emoji(hotwords, lexicon, emoji, cfg);
         }
         idx
     }

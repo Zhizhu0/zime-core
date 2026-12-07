@@ -1,6 +1,6 @@
 [package]
 name = "zime-core"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Modeless mixed-input symbolic IME core engine with word-level 3-gram decoding"
 

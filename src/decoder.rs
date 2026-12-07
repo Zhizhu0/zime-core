@@ -52,6 +52,8 @@ pub struct SegmentDetail {
     pub pack_score: f64,
     pub typo_score: f64,
     pub is_typo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_abbr: bool,
     pub lex_score: f64,
     pub channel_score: f64,
     pub switch_score: f64,
@@ -312,6 +314,7 @@ struct EdgeMeta {
     user_phrase_bonus: f64,
     is_subspan: bool,
     user_scale: f64,
+    ctx_override_scale: f64,
     jp_sp_collision: bool,
     is_letter_mapped_sym: bool,
     first_char: char,
@@ -346,7 +349,13 @@ fn edge_user_scale(edge: &LatticeEdge, is_sp_active: bool, _is_full_input: bool)
         ChannelKind::Symbol => 0.55,
         _ => 1.0,
     };
-    let typo_scale = if edge.is_typo { 0.15 } else { 1.0 };
+    let typo_scale = if edge.is_typo {
+        0.15
+    } else if edge.is_abbr {
+        0.55
+    } else {
+        1.0
+    };
     ch_scale * reading_user_scale(edge.reading_log_prob) * typo_scale
 }
 
@@ -434,6 +443,20 @@ fn oov_domain_lm_comp(
     base * scale
 }
 
+/// Attenuate custom `zh_words` phrase bonus on sub-spans that are already well-attested
+/// high-frequency base-corpus words (e.g. `有一` with `lm_uni_count >= 500`), so an
+/// accidentally auto-learned common sub-word cannot hijack cohesive longer dictionary words
+/// (`有一种`), while preserving full boost for OOV / rare personal words (`徐支`, `未审先知`)
+/// and exact full-input matches.
+#[inline]
+fn effective_user_phrase_bonus(raw_phrase_bonus: f64, lm_uni_count: f64, is_subspan: bool) -> f64 {
+    if raw_phrase_bonus <= 0.0 || !is_subspan || lm_uni_count <= 200.0 {
+        return raw_phrase_bonus;
+    }
+    let t = ((lm_uni_count - 200.0) / 300.0).clamp(0.0, 1.0);
+    raw_phrase_bonus * (1.0 - t)
+}
+
 /// IDF-weighted single-char context boost: when a rare/salient Chinese character appears in
 /// screen or surrounding context (`protected_chars`), lift it smoothly without boosting
 /// ubiquitous everyday characters (`的`/`了`/`是`/`把`/`斯`).
@@ -465,6 +488,8 @@ fn single_char_ctx_boost(
 fn typo_external_boost_scale(edge: &LatticeEdge) -> f64 {
     if edge.is_typo {
         0.25
+    } else if edge.is_abbr {
+        0.65
     } else {
         1.0
     }
@@ -502,6 +527,11 @@ fn edge_code_pref_score(
         // headroom to overcome large formal-corpus LM gaps for rare characters, while staying
         // 0.0 on sub-spans so multi-char words are never hijacked.
         up.code_pref_boost(raw_slice, &edge.text, now_ts, 5.0, 9.5)
+    } else if is_full_input && !edge.is_abbr {
+        // Exact whole-input multi-char Chinese selection (e.g. `jimidou` -> `基米斗`) needs
+        // enough headroom beyond 2 commits so repeated user choices can always overcome a
+        // competing page-context homophone (`基米豆`), while sub-spans stay strictly capped.
+        up.code_pref_boost(raw_slice, &edge.text, now_ts, 3.2, 12.0)
     } else {
         up.code_pref_boost(raw_slice, &edge.text, now_ts, 3.2, 5.5)
     };
@@ -520,7 +550,11 @@ fn edge_code_pref_score(
             ChannelKind::Jianpin => 0.35,
             ChannelKind::English if edge.text.len() <= 2 => 0.0,
             _ if edge.text.chars().count() == 1 => 0.0,
-            _ => 0.25,
+            // Non-Jianpin multi-char sub-spans (`一个`, `数据`) already receive personalized unigram
+            // & bigram/trigram boosts from `UserProfile`; stacking `code_prefs` on top of sub-spans
+            // double-counts frequent sub-words and causes split paths (`早+一个`, `加+数据`) to
+            // hijack full dictionary words (`造一个`, `假数据`).
+            _ => 0.0,
         }
     };
     raw_cp * scale * reading_user_scale(edge.reading_log_prob)
@@ -531,10 +565,21 @@ fn edge_code_pref_score(
 /// natural Quanpin+Jianpin mixing when Shuangpin is disabled (`nisj` -> `你神经`) and non-colliding
 /// Jianpin (`buyg` -> `不应该`, where `yg` is not a valid Shuangpin pair).
 #[inline]
+fn sp_qp_splice_penalty(config: &EngineConfig) -> f64 {
+    let base_pen = config.decoder.switch_penalty;
+    let gap = (config.channels.shuangpin.weight - config.channels.quanpin.weight).max(0.0);
+    // Prevent splitting a Quanpin word into Quanpin + a 2-key shared syllable in Shuangpin
+    // (e.g. `shitu` -> `是(QP)+土(SP)`) from profiting off the Shuangpin-over-Quanpin per-key
+    // weight advantage (`2 * (sp_weight - qp_weight)`).
+    (base_pen + 2.0 * gap + 0.6).max(base_pen + 1.5)
+}
+
+#[inline]
 fn channel_switch_score(
     prev: Option<ChannelKind>,
     curr: ChannelKind,
     base_pen: f64,
+    sp_qp_splice_pen: f64,
     is_sp_active: bool,
     curr_jp_sp_collision: bool,
 ) -> f64 {
@@ -557,7 +602,7 @@ fn channel_switch_score(
                     -(base_pen + 4.5)
                 }
             } else if is_sp_qp_splice {
-                -(base_pen + 1.5)
+                -sp_qp_splice_pen
             } else {
                 -base_pen
             }
@@ -803,12 +848,14 @@ pub fn score_prefix_edge(
         && !raw_label.is_empty()
         && raw_label.chars().all(|c| c.is_ascii_alphabetic());
 
-    let user_phrase_bonus = match active_user {
+    let raw_user_phrase_bonus = match active_user {
         Some(up) if edge.channel != ChannelKind::English => {
             up.zh_word_phrase_bonus(&edge.text, now_ts)
         }
         _ => 0.0,
     };
+    let user_phrase_bonus =
+        effective_user_phrase_bonus(raw_user_phrase_bonus, lm_uni_count, is_subspan);
     let user_score = if let Some(up) = active_user {
         let raw_usr = score_user_boost(
             up,
@@ -869,8 +916,12 @@ pub fn score_prefix_edge(
     let raw_pack_boost = if config.dict_packs.enabled {
         dict_packs
             .map(|p| {
-                p.edge_boost(&edge.text, edge.channel, config.dict_packs.max_boost_per_edge)
-                    * typo_ext_scale
+                p.edge_boost_for_reading(
+                    &edge.text,
+                    &edge.syl_ids,
+                    edge.channel,
+                    config.dict_packs.max_boost_per_edge,
+                ) * typo_ext_scale
             })
             .unwrap_or(0.0)
     } else {
@@ -893,6 +944,7 @@ pub fn score_prefix_edge(
         history.prev_channel,
         edge.channel,
         config.decoder.switch_penalty,
+        sp_qp_splice_penalty(config),
         is_sp_active,
         false,
     );
@@ -944,6 +996,7 @@ pub fn score_prefix_edge(
         pack_score,
         typo_score: edge.typo_score,
         is_typo: edge.is_typo,
+        is_abbr: edge.is_abbr,
         lex_score,
         channel_score,
         switch_score,
@@ -1094,6 +1147,18 @@ pub fn decode_lattice_full(
     let mut pruned_indices: Vec<u32> = Vec::with_capacity(beam_size);
     let mut edge_metas: Vec<EdgeMeta> = Vec::new();
     let mut char_uni_cache: FxHashMap<u32, f64> = FxHashMap::default();
+    let full_code_best_cp = if dctx.active_ctx.is_some() {
+        dctx.active_user
+            .filter(|u| !u.code_prefs.is_empty())
+            .map(|up| {
+                let full_code = lattice.primary_slice(0, n);
+                let best = up.max_code_pref_weight(&full_code, dctx.now_ts);
+                (full_code, best)
+            })
+            .filter(|(_, best)| *best > 2.5)
+    } else {
+        None
+    };
 
     for pos in 0..n {
         if buckets[pos].is_empty() {
@@ -1140,6 +1205,7 @@ pub fn decode_lattice_full(
             edges,
             lattice,
             &dctx,
+            full_code_best_cp.as_ref().map(|(c, w)| (c.as_str(), *w)),
             &mut edge_metas,
             &mut char_uni_cache,
         );
@@ -1147,6 +1213,7 @@ pub fn decode_lattice_full(
         let lm_w = config.decoder.lm_weight;
         let clm_w = config.decoder.char_lm_weight;
         let sw_pen = config.decoder.switch_penalty;
+        let sp_qp_pen = sp_qp_splice_penalty(config);
 
         for &parent_idx in &pruned_indices {
             let hyp = arena[parent_idx as usize];
@@ -1213,8 +1280,9 @@ pub fn decode_lattice_full(
                     0.0
                 };
 
-                let jp_ng_scale =
-                    jianpin_ctx_ngram_scale(edge, lattice.is_sp_active) * typo_external_boost_scale(edge);
+                let jp_ng_scale = jianpin_ctx_ngram_scale(edge, lattice.is_sp_active)
+                    * typo_external_boost_scale(edge)
+                    * meta.ctx_override_scale;
                 let ctx_bi_score = if has_ctx_bigrams && meta.is_zh_channel {
                     dctx.active_ctx
                         .unwrap()
@@ -1241,6 +1309,7 @@ pub fn decode_lattice_full(
                     hyp.prev_channel,
                     edge.channel,
                     sw_pen,
+                    sp_qp_pen,
                     lattice.is_sp_active,
                     meta.jp_sp_collision,
                 );
@@ -1281,6 +1350,7 @@ pub fn decode_lattice_full(
 
     let mut terminal = score_terminal_nodes(
         &buckets[n],
+        &arena,
         lattice,
         &dctx,
         active_right,
@@ -1297,6 +1367,7 @@ fn precompute_edge_metas(
     edges: &[LatticeEdge],
     lattice: &Lattice,
     dctx: &DecodeCtx<'_>,
+    full_code_best_cp: Option<(&str, f64)>,
     edge_metas: &mut Vec<EdgeMeta>,
     char_uni_cache: &mut FxHashMap<u32, f64>,
 ) {
@@ -1316,6 +1387,30 @@ fn precompute_edge_metas(
         let is_full_input = edge.start == 0 && edge.end == n;
         let is_subspan = !is_full_input && edge.channel != ChannelKind::Jianpin;
         let typo_ext_scale = typo_external_boost_scale(edge);
+        // When the user has repeatedly selected a specific whole-input word on this exact
+        // keystroke (`code_prefs`), smoothly attenuate passive page-context boosts on competing
+        // homophones (and their sub-span splits like `基米`+`豆`) so explicit user preference
+        // always converges over screen context pollution.
+        let ctx_user_override_scale =
+            if let (Some(up), Some((full_code, best_w))) = (dctx.active_user, full_code_best_cp) {
+                let this_w = if is_full_input {
+                    if edge.channel == ChannelKind::English {
+                        up.code_pref_weight(full_code, &edge.text.to_ascii_lowercase(), dctx.now_ts)
+                    } else {
+                        up.code_pref_weight(full_code, &edge.text, dctx.now_ts)
+                    }
+                } else {
+                    0.0
+                };
+                let gap = (best_w - this_w).max(0.0);
+                if gap > 1.5 {
+                    1.0 / (1.0 + 0.65 * gap)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
         let ctx_direct = dctx
             .active_ctx
             .map(|c| {
@@ -1329,13 +1424,15 @@ fn precompute_edge_metas(
                     lm_uni_count,
                     dctx.config.context.max_boost_per_edge,
                 )) * typo_ext_scale
+                    * ctx_user_override_scale
             })
             .unwrap_or(0.0);
         let raw_pack_direct = dctx
             .active_packs
             .map(|p| {
-                p.edge_boost(
+                p.edge_boost_for_reading(
                     &edge.text,
+                    &edge.syl_ids,
                     edge.channel,
                     dctx.config.dict_packs.max_boost_per_edge,
                 ) * typo_ext_scale
@@ -1360,12 +1457,15 @@ fn precompute_edge_metas(
                 .iter()
                 .all(|c| c.is_ascii_alphabetic());
 
-        let user_phrase_bonus = match dctx.active_user {
-            Some(up) if edge.channel != ChannelKind::English => {
-                up.zh_word_phrase_bonus(&edge.text, dctx.now_ts)
-            }
-            _ => 0.0,
+        let raw_user_phrase_bonus = match dctx.active_user {
+            Some(up) if edge.channel != ChannelKind::English => up
+                .zh_word_phrase_bonus(&edge.text, dctx.now_ts)
+                .max(up.custom_phrase_bonus(&edge.text, dctx.now_ts)),
+            Some(up) => up.custom_phrase_bonus(&edge.text, dctx.now_ts),
+            None => 0.0,
         };
+        let user_phrase_bonus =
+            effective_user_phrase_bonus(raw_user_phrase_bonus, lm_uni_count, is_subspan);
         let pack_direct = effective_pack_boost(
             edge,
             raw_pack_direct,
@@ -1438,6 +1538,7 @@ fn precompute_edge_metas(
             user_phrase_bonus,
             is_subspan,
             user_scale: edge_user_scale(edge, lattice.is_sp_active, is_full_input),
+            ctx_override_scale: ctx_user_override_scale,
             jp_sp_collision,
             is_letter_mapped_sym,
             first_char,
@@ -1451,6 +1552,7 @@ fn precompute_edge_metas(
 /// Score right boundary at `pos == n`: either `right_context` transitions (mid-sentence) or `<EOS>`.
 fn score_terminal_nodes(
     final_bucket: &[BeamNode],
+    arena: &[BeamNode],
     lattice: &Lattice,
     dctx: &DecodeCtx<'_>,
     active_right: Option<&RightContextTargets>,
@@ -1544,24 +1646,40 @@ fn score_terminal_nodes(
                 } else {
                     0.0
                 };
+                let last_edge_chars = lattice
+                    .edges_from
+                    .get(node.edge_pos as usize)
+                    .and_then(|v| v.get(node.edge_idx as usize))
+                    .map(|e| e.text.chars().count())
+                    .unwrap_or(0);
+                let prev_edge_chars = if node.parent != ROOT_PARENT {
+                    let pnode = arena[node.parent as usize];
+                    if pnode.parent != ROOT_PARENT {
+                        lattice
+                            .edges_from
+                            .get(pnode.edge_pos as usize)
+                            .and_then(|v| v.get(pnode.edge_idx as usize))
+                            .map(|e| e.text.chars().count())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let ends_with_single_char_pair = last_edge_chars == 1 && prev_edge_chars == 1;
+                // Data-driven sentence-final particle check: a final character whose
+                // unigram-conditioned `<EOS>` probability in `char_lm` significantly exceeds
+                // the global `<EOS>` prior (`P(<EOS> | cprev1) > 3.5 * P(<EOS>)`), empirically
+                // identifying sentence-final particles (`吧`/`呢`/`吗`/`啊`/`了`) without hardcoding.
+                let is_final_particle = dctx.use_char_lm
+                    && dctx
+                        .char_lm
+                        .unwrap()
+                        .log_prob_id_with_uni(ceos, ceos_char_uni, 0, node.cprev1)
+                        > (3.5 * ceos_char_uni).max(1e-12).ln();
                 let mut eff_eos = if allow_sparse_eos_shrink {
                     let prev_uni = dctx.lm.unigram_count_id(node.prev1);
-                    let last_edge_chars = lattice
-                        .edges_from
-                        .get(node.edge_pos as usize)
-                        .and_then(|v| v.get(node.edge_idx as usize))
-                        .map(|e| e.text.chars().count())
-                        .unwrap_or(0);
-                    // Data-driven clause-end check: either a 3+ char phrase/clause, or a final
-                    // character whose unigram-conditioned `<EOS>` probability in `char_lm`
-                    // significantly exceeds the global `<EOS>` prior (`P(<EOS> | cprev1) > 3.5 * P(<EOS>)`),
-                    // empirically identifying sentence-final particles without hardcoding characters.
-                    let is_final_particle = dctx.use_char_lm
-                        && dctx
-                            .char_lm
-                            .unwrap()
-                            .log_prob_id_with_uni(ceos, ceos_char_uni, 0, node.cprev1)
-                            > (3.5 * ceos_char_uni).max(1e-12).ln();
                     let is_clause_end = last_edge_chars >= 3 || is_final_particle;
                     if prev_uni < 500.0 {
                         let shrink = ((500.0 - prev_uni) / 350.0).clamp(0.0, 1.0);
@@ -1592,8 +1710,20 @@ fn score_terminal_nodes(
                 } else {
                     word_eos + char_eos
                 };
-                if !ends_with_punct && node.prev_channel != Some(ChannelKind::Symbol) && eff_eos < -7.5 {
-                    eff_eos = -7.5 + 0.35 * (eff_eos + 7.5);
+                if !ends_with_punct && node.prev_channel != Some(ChannelKind::Symbol) {
+                    if eff_eos < -7.5 {
+                        eff_eos = -7.5 + 0.35 * (eff_eos + 7.5);
+                    } else if ends_with_single_char_pair
+                        && !is_final_particle
+                        && eff_eos > neutral_eos
+                    {
+                        // When a path ends in two consecutive single-char segments (e.g. `有`+`一`+`中`),
+                        // `word_lm` and `char_lm` evaluate the exact same 2-char `<EOS>` trigram twice
+                        // (`P(</s> | 一, 中)`), creating an artificial +4.4 title-ending windfall over
+                        // cohesive multi-char words (`有一种`) while leaving cohesive words (`时候`, `输入法`)
+                        // and word+particle clauses (`神经`+`吧`) completely untouched.
+                        eff_eos = neutral_eos + 0.25 * (eff_eos - neutral_eos);
+                    }
                 }
                 eff_eos
             };
@@ -1612,7 +1742,9 @@ fn extract_unique_candidates(
 ) -> Vec<Candidate> {
     let mut seen: HashMap<String, usize> = HashMap::with_capacity(top_k * 2);
     let mut unique: Vec<Candidate> = Vec::with_capacity(top_k);
-    for (total_score, eos_lm_score, node) in terminal {
+    let mut consumed_terminal = 0usize;
+    for (idx, &(total_score, eos_lm_score, node)) in terminal.iter().enumerate() {
+        consumed_terminal = idx + 1;
         let path_edges = collect_path_edges(node, arena);
         let text: String = path_edges
             .iter()
@@ -1670,7 +1802,191 @@ fn extract_unique_candidates(
             }
         }
     }
+    // Never let an abbreviated Chinese candidate (partial-initial Quanpin/Shuangpin like
+    // `zhu -> z+hu = 租户` / `shui -> s+hui = 社会`, or Jianpin in pure Quanpin mode)
+    // take Rank #1 when a complete, exact, non-typo, non-abbreviated pinyin candidate
+    // exists for the same input. Non-complete inputs (`mxian`, `mguo`, `duil`, `nandshuo`,
+    // `sj`, `zjw`) have no exact complete pinyin candidate and stay Rank #1 untouched.
+    if !unique.is_empty() {
+        let top_is_abbr_zh = !unique[0].segments.is_empty()
+            && unique[0].segments.iter().all(|s| {
+                matches!(
+                    s.channel,
+                    ChannelKind::Shuangpin | ChannelKind::Quanpin | ChannelKind::Jianpin
+                ) && !s.is_typo
+            })
+            && unique[0].segments.iter().any(|s| {
+                s.is_abbr || (!lattice.is_sp_active && s.channel == ChannelKind::Jianpin)
+            });
+        if top_is_abbr_zh {
+            let is_exact_pinyin_cand = |c: &Candidate| {
+                !c.segments.is_empty()
+                    && c.segments.iter().all(|s| {
+                        matches!(s.channel, ChannelKind::Quanpin | ChannelKind::Shuangpin)
+                            && !s.is_typo
+                            && !s.is_abbr
+                    })
+            };
+            if let Some(exact_idx) = unique
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(idx, c)| is_exact_pinyin_cand(c).then_some(idx))
+            {
+                let best_exact = unique.remove(exact_idx);
+                unique.insert(0, best_exact);
+            } else if consumed_terminal < terminal.len() {
+                for &(total_score, eos_lm_score, node) in &terminal[consumed_terminal..] {
+                    let path_edges = collect_path_edges(node, arena);
+                    let is_exact_path = !path_edges.is_empty()
+                        && path_edges.iter().all(|&(p, e)| {
+                            let edge = &lattice.edges_from[p][e];
+                            edge.is_separator()
+                                || (matches!(
+                                    edge.channel,
+                                    ChannelKind::Quanpin | ChannelKind::Shuangpin
+                                ) && !edge.is_typo
+                                    && !edge.is_abbr)
+                        });
+                    if is_exact_path {
+                        let text: String = path_edges
+                            .iter()
+                            .map(|&(p, e)| lattice.edges_from[p][e].text.as_str())
+                            .collect();
+                        if !seen.contains_key(&text) {
+                            let segments =
+                                reconstruct_segments(&path_edges, lattice, dctx, history);
+                            unique.insert(
+                                0,
+                                Candidate {
+                                    text,
+                                    display_text: None,
+                                    score: total_score,
+                                    eos_lm_score,
+                                    consumed_len: lattice.len,
+                                    kind: CandidateKind::Full,
+                                    segments,
+                                },
+                            );
+                            if unique.len() > top_k {
+                                unique.pop();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Guarantee recall & anti-flooding for exact full-span multi-character dictionary words:
+    // when an input string matches exact dictionary words (`edge.start == 0 && edge.end == n`),
+    // fragmented all-single-char splices (e.g. `是+土`, `是+图`, `是+吐`...) must neither push
+    // lower-frequency exact dictionary words (e.g. `识图`) past `top_k` nor flood slots ahead
+    // of them. Rank #1 is always preserved untouched.
+    if top_k > 1 && !unique.is_empty() && !lattice.edges_from.is_empty() {
+        let has_exact_full_dict_edge = lattice.edges_from[0].iter().any(|e| {
+            e.end == lattice.len
+                && !e.is_typo
+                && !e.is_abbr
+                && matches!(e.channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
+                && e.text.chars().count() >= 2
+        });
+        if has_exact_full_dict_edge {
+            let max_exact_words = dctx.config.decoder.max_word_candidates.max(top_k);
+            let mut exact_count = unique
+                .iter()
+                .filter(|c| is_exact_full_zh_dict_word(c))
+                .count();
+            if exact_count < max_exact_words && consumed_terminal < terminal.len() {
+                for &(total_score, eos_lm_score, node) in &terminal[consumed_terminal..] {
+                    let path_edges = collect_path_edges(node, arena);
+                    if path_edges.len() != 1 {
+                        continue;
+                    }
+                    let (p, e) = path_edges[0];
+                    let edge = &lattice.edges_from[p][e];
+                    if p != 0
+                        || edge.end != lattice.len
+                        || edge.is_typo
+                        || edge.is_abbr
+                        || !matches!(edge.channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
+                        || edge.text.chars().count() < 2
+                    {
+                        continue;
+                    }
+                    if !seen.contains_key(&edge.text) {
+                        let text = edge.text.clone();
+                        seen.insert(text.clone(), unique.len());
+                        let segments = reconstruct_segments(&path_edges, lattice, dctx, history);
+                        unique.push(Candidate {
+                            text,
+                            display_text: None,
+                            score: total_score,
+                            eos_lm_score,
+                            consumed_len: lattice.len,
+                            kind: CandidateKind::Full,
+                            segments,
+                        });
+                        exact_count += 1;
+                        if exact_count >= max_exact_words {
+                            break;
+                        }
+                    }
+                }
+            }
+            if unique.len() > 1 && exact_count > 0 {
+                // Keep Rank #1 untouched; among slots 2.., place exact single-segment full-span
+                // candidates (dictionary words, full numbers, full English words) ahead of
+                // multi-segment splices (`是+土`, `是+57`, `丧+857`, ...) while preserving
+                // relative score order within each group.
+                let mut rest = unique.split_off(1);
+                let mut single_seg: Vec<Candidate> = Vec::with_capacity(rest.len());
+                let mut multi_seg: Vec<Candidate> = Vec::new();
+                for cand in rest.drain(..) {
+                    if is_exact_full_single_segment(&cand) {
+                        single_seg.push(cand);
+                    } else {
+                        multi_seg.push(cand);
+                    }
+                }
+                unique.extend(single_seg);
+                unique.extend(multi_seg);
+                if unique.len() > top_k {
+                    unique.truncate(top_k);
+                }
+            }
+        }
+    }
     unique
+}
+
+#[inline]
+fn is_exact_full_zh_dict_word(cand: &Candidate) -> bool {
+    if cand.segments.len() != 1 {
+        return false;
+    }
+    let seg = &cand.segments[0];
+    matches!(seg.channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
+        && !seg.is_typo
+        && !seg.is_abbr
+        && seg.text.chars().count() >= 2
+}
+
+#[inline]
+fn is_exact_full_single_segment(cand: &Candidate) -> bool {
+    if cand.segments.len() != 1 {
+        return false;
+    }
+    let seg = &cand.segments[0];
+    !seg.is_typo
+        && !seg.is_abbr
+        && matches!(
+            seg.channel,
+            ChannelKind::Shuangpin
+                | ChannelKind::Quanpin
+                | ChannelKind::Number
+                | ChannelKind::English
+        )
 }
 
 #[inline]
@@ -1775,12 +2091,15 @@ fn reconstruct_segments(
                 .all(|c| c.is_ascii_alphabetic());
 
         let lm_uni_count = lm.unigram_count_id(edge.lm_token_id);
-        let user_phrase_bonus = match dctx.active_user {
-            Some(up) if edge.channel != ChannelKind::English => {
-                up.zh_word_phrase_bonus(&edge.text, dctx.now_ts)
-            }
-            _ => 0.0,
+        let raw_user_phrase_bonus = match dctx.active_user {
+            Some(up) if edge.channel != ChannelKind::English => up
+                .zh_word_phrase_bonus(&edge.text, dctx.now_ts)
+                .max(up.custom_phrase_bonus(&edge.text, dctx.now_ts)),
+            Some(up) => up.custom_phrase_bonus(&edge.text, dctx.now_ts),
+            None => 0.0,
         };
+        let user_phrase_bonus =
+            effective_user_phrase_bonus(raw_user_phrase_bonus, lm_uni_count, is_subspan);
         let user_score = if let Some(up) = dctx.active_user {
             let raw_usr = score_user_boost(
                 up,
@@ -1835,8 +2154,12 @@ fn reconstruct_segments(
         let raw_pack_score = dctx
             .active_packs
             .map(|p| {
-                p.edge_boost(&edge.text, edge.channel, config.dict_packs.max_boost_per_edge)
-                    * typo_ext_scale
+                p.edge_boost_for_reading(
+                    &edge.text,
+                    &edge.syl_ids,
+                    edge.channel,
+                    config.dict_packs.max_boost_per_edge,
+                ) * typo_ext_scale
             })
             .unwrap_or(0.0);
         let pack_score = effective_pack_boost(
@@ -1862,6 +2185,7 @@ fn reconstruct_segments(
             prev_channel,
             edge.channel,
             config.decoder.switch_penalty,
+            sp_qp_splice_penalty(config),
             lattice.is_sp_active,
             jp_sp_collision,
         );
@@ -1882,6 +2206,7 @@ fn reconstruct_segments(
             pack_score,
             typo_score: edge.typo_score,
             is_typo: edge.is_typo,
+            is_abbr: edge.is_abbr,
             lex_score,
             channel_score,
             switch_score,

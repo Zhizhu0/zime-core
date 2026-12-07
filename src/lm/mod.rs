@@ -416,7 +416,11 @@ impl TrigramLM {
                 if self.has_large_corpus {
                     let char_cnt = fallback_word.chars().count();
                     let mult = if char_cnt >= 2 { 0.8 } else { 0.4 };
-                    (lp * mult).clamp(1e-9, 0.01)
+                    // Multi-char words explicitly present in base extension/Tencent dicts often carry
+                    // a flat placeholder weight (e.g. `100`); keep their prior above `2e-7` so they
+                    // aren't crushed 30x worse than unknown OOV tokens while avoiding noisy 3-char inflation.
+                    let floor = if char_cnt >= 2 { 2e-7 } else { 1e-9 };
+                    (lp * mult).clamp(floor, 0.01)
                 } else if self.has_large_lexicon_prior {
                     let char_cnt = fallback_word.chars().count();
                     let mult = if char_cnt >= 2 { 2.5 } else { 0.85 };

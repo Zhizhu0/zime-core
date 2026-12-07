@@ -920,6 +920,9 @@ pub struct Lexicon {
     /// Data-driven top high-frequency single CJK characters derived from loaded dictionary frequencies
     /// (used for IDF/stop-character filtering in context indexing without hardcoding character lists).
     high_freq_chars: HashSet<char>,
+    /// Deferred no-pinyin Chinese entries (`<word>\t<weight>` or `<word>`, e.g. `zh_tencent_rime_ice.dict.yaml`)
+    /// resolved once single-character readings are indexed in `finalize()`.
+    deferred_no_pinyin: Vec<(String, u64)>,
     pub max_jianpin_len: usize,
     pub max_en_len: usize,
     pub jianpin_min_freq: u64,
@@ -939,6 +942,7 @@ impl Default for Lexicon {
             en_typo_buckets: HashMap::new(),
             char_to_syllables: HashMap::new(),
             high_freq_chars: HashSet::new(),
+            deferred_no_pinyin: Vec::new(),
             max_jianpin_len: 0,
             max_en_len: 0,
             jianpin_min_freq: 3000,
@@ -991,6 +995,7 @@ impl Lexicon {
             en_max_freq: 1.0,
             char_to_syllables: HashMap::new(),
             high_freq_chars: HashSet::new(),
+            deferred_no_pinyin: Vec::new(),
             max_en_len: 0,
             en_typo_keys: Vec::new(),
             en_typo_buckets: HashMap::new(),
@@ -1180,14 +1185,37 @@ impl Lexicon {
                 Some(w) if !w.trim().is_empty() => w.trim(),
                 _ => continue,
             };
-            let py_col = match parts.next() {
-                Some(p) if !p.trim().is_empty() => p.trim(),
-                _ => continue,
+            let col2 = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty());
+            let col3 = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty());
+
+            // Support Rime no-pinyin formats: `<word>` or `<word>\t<weight>` (e.g. `zh_tencent_rime_ice.dict.yaml`)
+            let (py_col, freq) = match (col2, col3) {
+                (None, _) => {
+                    let char_cnt = word.chars().count();
+                    if (2..=12).contains(&char_cnt)
+                        && word.chars().all(crate::context::is_cjk_char)
+                    {
+                        self.deferred_no_pinyin.push((word.to_string(), 100));
+                    }
+                    continue;
+                }
+                (Some(c2), None) if c2.bytes().all(|b| b.is_ascii_digit()) => {
+                    if let Ok(f) = c2.parse::<u64>() {
+                        let char_cnt = word.chars().count();
+                        if f > 0
+                            && (2..=12).contains(&char_cnt)
+                            && word.chars().all(crate::context::is_cjk_char)
+                        {
+                            self.deferred_no_pinyin.push((word.to_string(), f));
+                        }
+                    }
+                    continue;
+                }
+                (Some(c2), c3_opt) => {
+                    let f: u64 = c3_opt.and_then(|s| s.parse().ok()).unwrap_or(1000);
+                    (c2, f)
+                }
             };
-            let freq: u64 = parts
-                .next()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(1000);
             if freq == 0 {
                 continue;
             }
@@ -1321,10 +1349,9 @@ impl Lexicon {
     }
 
     pub fn finalize(&mut self) {
-        self.is_large_corpus_freq = self.zh_word_count() > 20_000;
-        self.syllable_trie.finalize(24, 256);
-
-        // Build reverse CJK char -> top syllable IDs (sorted by descending frequency)
+        // Build reverse CJK char -> top syllable IDs (sorted by descending frequency) BEFORE
+        // finalizing the trie so deferred no-pinyin dictionaries (`zh_tencent_rime_ice.dict.yaml`)
+        // can infer primary syllable paths from loaded single-char readings.
         let mut char_readings: HashMap<char, Vec<(u16, u64)>> = HashMap::new();
         for (syl_idx, &node_idx) in self.syllable_trie.root_children.iter().enumerate() {
             if node_idx == 0 {
@@ -1353,6 +1380,59 @@ impl Lexicon {
             self.char_to_syllables
                 .insert(ch, list.into_iter().map(|x| x.0).collect());
         }
+
+        // Resolve deferred no-pinyin words (e.g. Tencent word list) using each char's primary reading.
+        if !self.deferred_no_pinyin.is_empty() {
+            let deferred = std::mem::take(&mut self.deferred_no_pinyin);
+            let mut syl_ids: Vec<u16> = Vec::with_capacity(12);
+            let mut jp_buf = String::with_capacity(12);
+            for (word, freq) in deferred {
+                if self.zh_word_freq.get(&word).copied().unwrap_or(0) >= freq {
+                    continue;
+                }
+                syl_ids.clear();
+                jp_buf.clear();
+                let mut ok = true;
+                for ch in word.chars() {
+                    if let Some(&primary_sid) = self
+                        .char_to_syllables
+                        .get(&ch)
+                        .and_then(|v| v.first())
+                    {
+                        syl_ids.push(primary_sid);
+                        if let Some(init_ch) =
+                            id_to_syllable(primary_sid).and_then(syllable_initial_char)
+                        {
+                            jp_buf.push(init_ch);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || syl_ids.is_empty() {
+                    continue;
+                }
+                let entry_freq = self.zh_word_freq.entry(word.clone()).or_insert(0);
+                if freq > *entry_freq {
+                    *entry_freq = freq;
+                }
+                self.syllable_trie.insert(&syl_ids, &word, freq);
+                if (2..=8).contains(&syl_ids.len())
+                    && freq >= self.jianpin_min_freq
+                    && jp_buf.len() == syl_ids.len()
+                {
+                    if jp_buf.len() > self.max_jianpin_len {
+                        self.max_jianpin_len = jp_buf.len();
+                    }
+                    let list = self.jianpin_map.entry(jp_buf.clone()).or_default();
+                    upsert_word(list, &word, freq);
+                }
+            }
+        }
+
+        self.is_large_corpus_freq = self.zh_word_count() > 20_000;
+        self.syllable_trie.finalize(24, 256);
 
         for list in self.jianpin_map.values_mut() {
             sort_cap_normalize(list, 16);

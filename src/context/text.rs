@@ -368,6 +368,15 @@ pub(crate) fn compile_mixed_phrase(
     boost: f64,
     lexicon: &Lexicon,
 ) -> Option<MixedPhrase> {
+    compile_mixed_phrase_with_emoji(surface, boost, lexicon, None)
+}
+
+pub(crate) fn compile_mixed_phrase_with_emoji(
+    surface: &str,
+    boost: f64,
+    lexicon: &Lexicon,
+    emoji: Option<&crate::emoji::EmojiMapper>,
+) -> Option<MixedPhrase> {
     let chars: Vec<char> = surface.chars().collect();
     let mut atoms: Vec<MixedAtom> = Vec::new();
     let mut lm_text = String::with_capacity(surface.len());
@@ -407,6 +416,14 @@ pub(crate) fn compile_mixed_phrase(
             atoms.push(MixedAtom::ZhChar(buf, cnt as u8));
             lm_text.push(simp_ch);
             i += 1;
+        } else if let Some((em_len, em_surface)) =
+            emoji.and_then(|em| em.emoji_cluster_at(&chars, i))
+        {
+            let (em_atoms, em_lm) = emoji?.emoji_atoms(&em_surface, lexicon)?;
+            has_cjk = true;
+            atoms.extend(em_atoms);
+            lm_text.push_str(&em_lm);
+            i += em_len;
         } else {
             return None;
         }

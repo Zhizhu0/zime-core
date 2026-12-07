@@ -125,14 +125,30 @@ impl CompositionSession {
     /// Format the remaining uncommitted input string by automatically inserting `sep` (e.g. `'\''`)
     /// according to the syllable/segment boundaries of the first overall candidate (`all_candidates()[0]`).
     pub fn formatted_preedit(&self, sep: char, manual_sep: Option<char>) -> String {
+        self.formatted_preedit_for_candidate(0, sep, manual_sep)
+    }
+
+    /// Format the remaining uncommitted input string by inserting `sep` (e.g. `'\''`)
+    /// according to the syllable/segment boundaries of candidate `cand_idx` in `all_candidates()`
+    /// (falls back to candidate `0` if `cand_idx` is out of range).
+    pub fn formatted_preedit_for_candidate(
+        &self,
+        cand_idx: usize,
+        sep: char,
+        manual_sep: Option<char>,
+    ) -> String {
         let remaining = &self.tokens[self.cursor..];
         if remaining.is_empty() {
             return String::new();
         }
-        let Some(first) = self.candidates.first() else {
+        let Some(target) = self
+            .candidates
+            .get(cand_idx)
+            .or_else(|| self.candidates.first())
+        else {
             return Self::tokens_to_raw(remaining);
         };
-        if first.segments.is_empty() {
+        if target.segments.is_empty() {
             return Self::tokens_to_raw(remaining);
         }
 
@@ -142,7 +158,7 @@ impl CompositionSession {
 
         let mut out = String::new();
         let mut prev_was_punct = false;
-        for seg in &first.segments {
+        for seg in &target.segments {
             let curr_is_punct = seg.channel == crate::config::ChannelKind::Symbol
                 && is_punct_str(&seg.raw);
             let parts: Vec<&str> = if !seg.raw_parts.is_empty() {
@@ -164,7 +180,7 @@ impl CompositionSession {
             }
         }
 
-        let consumed = first.consumed_len.min(remaining.len());
+        let consumed = target.consumed_len.min(remaining.len());
         if consumed < remaining.len() {
             let tail = Self::tokens_to_raw(&remaining[consumed..]);
             if !tail.is_empty() {
