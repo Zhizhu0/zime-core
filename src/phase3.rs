@@ -50,6 +50,8 @@ pub struct ZimeTokenizer {
     special_list: Vec<(String, u32)>,
     multi_by_first: HashMap<char, Vec<(String, u32)>>,
     merge_ranks: HashMap<(String, String), usize>,
+    en_lower_to_ids: HashMap<String, Vec<u32>>,
+    max_en_token_len: usize,
     byte_start: u32,
     sym_start: u32,
     sym_end: u32,
@@ -110,6 +112,22 @@ impl ZimeTokenizer {
             merge_ranks.insert((a, b), rank);
         }
 
+        let en_start = spec.ranges.en_subword[0];
+        let en_end = spec.ranges.en_subword[1];
+        let mut en_lower_to_ids: HashMap<String, Vec<u32>> =
+            HashMap::with_capacity((en_end.saturating_sub(en_start)) as usize);
+        let mut max_en_token_len = 1usize;
+        for id in en_start..en_end {
+            let tok = &spec.tokens[id as usize];
+            if tok.is_ascii() && !tok.is_empty() {
+                max_en_token_len = max_en_token_len.max(tok.len());
+                en_lower_to_ids
+                    .entry(tok.to_ascii_lowercase())
+                    .or_default()
+                    .push(id);
+            }
+        }
+
         let eos_id = *spec
             .special_tokens
             .get("<EOS>")
@@ -126,11 +144,13 @@ impl ZimeTokenizer {
             special_list,
             multi_by_first,
             merge_ranks,
+            en_lower_to_ids,
+            max_en_token_len,
             byte_start: spec.ranges.byte_fallback[0],
             sym_start,
             sym_end,
             zh_end: spec.ranges.zh_char[1],
-            en_end: spec.ranges.en_subword[1],
+            en_end,
             eos_id,
             sep_id,
         })
@@ -186,6 +206,21 @@ impl ZimeTokenizer {
     #[inline]
     pub fn is_valid_output_token(&self, id: u32) -> bool {
         id == self.eos_id || (id >= self.sym_start && id < self.en_end)
+    }
+
+    /// Return all `EnSubword` token IDs whose ASCII lowercase form equals `lower`
+    /// (e.g. `"rust"` -> `["rust", "Rust", "RUST"]`).
+    #[inline]
+    pub fn en_case_variants(&self, lower: &str) -> &[u32] {
+        self.en_lower_to_ids
+            .get(lower)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn max_en_token_len(&self) -> usize {
+        self.max_en_token_len
     }
 
     fn encode_ascii_segment(&self, seg: &str, out: &mut Vec<u32>) {
@@ -512,13 +547,23 @@ pub fn build_dynamic_vocab(
     let mut all_ids: BTreeSet<u32> = BTreeSet::new();
     all_ids.insert(tokenizer.eos_id());
 
-    // Source 1: Tokens from Top-K candidates
+    // Source 1: Tokens from Top-K candidates (+ English case variants so lowercase coarse
+    // candidates like "cuda" or "python" also unlock "CUDA"/"Python" in V_dyn)
     let mut cand_set: HashSet<u32> = HashSet::new();
     for c in candidates {
         for tid in tokenizer.encode(c, false) {
             if tokenizer.is_valid_output_token(tid) {
                 cand_set.insert(tid);
                 all_ids.insert(tid);
+                if tokenizer.token_kind(tid) == TokenKind::EnSubword {
+                    if let Some(tok_str) = tokenizer.token_str(tid) {
+                        let lower = tok_str.to_ascii_lowercase();
+                        for &vid in tokenizer.en_case_variants(&lower) {
+                            cand_set.insert(vid);
+                            all_ids.insert(vid);
+                        }
+                    }
+                }
             }
         }
     }
@@ -612,7 +657,64 @@ pub fn build_dynamic_vocab(
         }
     }
 
-    // Also include mapped symbols/digits/ASCII letters reachable from raw keys
+    // Also include mapped symbols/digits/ASCII letters + case-insensitive EnSubword BPE tokens
+    // reachable from raw keys (exact substrings + 1-edit adjacent transpositions for typo slips)
+    let max_en_len = tokenizer.max_en_token_len().min(20);
+    let mut run_start: Option<usize> = None;
+    for idx in 0..=lower_chars.len() {
+        let is_alpha = idx < lower_chars.len() && lower_chars[idx].is_ascii_lowercase();
+        if is_alpha {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else if let Some(rs) = run_start.take() {
+            let run: String = lower_chars[rs..idx].iter().collect();
+            let n = run.len();
+            for start in 0..n {
+                let end_lim = (start + max_en_len).min(n);
+                for end in (start + 1)..=end_lim {
+                    for &vid in tokenizer.en_case_variants(&run[start..end]) {
+                        syl_tok_set.insert(vid);
+                        all_ids.insert(vid);
+                    }
+                }
+            }
+            // Single adjacent transposition recovery (e.g. "pythno" -> "python", "ggfu" -> "gguf")
+            if n >= 2 && n <= 40 {
+                let mut swapped = run.into_bytes();
+                for p in 0..swapped.len() - 1 {
+                    if swapped[p] != swapped[p + 1] {
+                        swapped.swap(p, p + 1);
+                        if let Ok(s) = std::str::from_utf8(&swapped) {
+                            let win_start = p.saturating_sub(max_en_len);
+                            let win_end = (p + 2 + max_en_len).min(s.len());
+                            for start in win_start..=p + 1 {
+                                let end_lim = (start + max_en_len).min(win_end);
+                                for end in (p + 1).max(start + 1)..=end_lim {
+                                    for &vid in tokenizer.en_case_variants(&s[start..end]) {
+                                        syl_tok_set.insert(vid);
+                                        all_ids.insert(vid);
+                                    }
+                                }
+                            }
+                        }
+                        swapped.swap(p, p + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Include ASCII space when keys contain ASCII alphanumeric (supports "cargo test", "Chrome DevTools")
+    if lower_chars.iter().any(|c| c.is_ascii_alphanumeric()) {
+        if let Some(sp_id) = tokenizer.token_id(" ") {
+            if tokenizer.is_valid_output_token(sp_id) {
+                syl_tok_set.insert(sp_id);
+                all_ids.insert(sp_id);
+            }
+        }
+    }
+
     for &ch in &lower_chars {
         let mut ch_buf = [0u8; 4];
         let ch_str = ch.encode_utf8(&mut ch_buf);
@@ -644,7 +746,7 @@ pub fn build_dynamic_vocab(
         }
     }
 
-    // Source 3: Context tokens (<PAGE>, <L>, <R>)
+    // Source 3: Context tokens (<PAGE>, <L>, <R>) + case variants for English context terms
     let mut ctx_set: HashSet<u32> = HashSet::new();
     for text in [page_text, left_context, right_context] {
         if text.is_empty() {
@@ -654,6 +756,15 @@ pub fn build_dynamic_vocab(
             if tokenizer.is_valid_output_token(tid) {
                 ctx_set.insert(tid);
                 all_ids.insert(tid);
+                if tokenizer.token_kind(tid) == TokenKind::EnSubword {
+                    if let Some(tok_str) = tokenizer.token_str(tid) {
+                        let lower = tok_str.to_ascii_lowercase();
+                        for &vid in tokenizer.en_case_variants(&lower) {
+                            ctx_set.insert(vid);
+                            all_ids.insert(vid);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1080,20 +1191,25 @@ pub struct TrainingSample {
     pub vdyn_ids: Option<Vec<u32>>,
 }
 
-/// Generate a single Phase 3 training/distillation sample by running the real `ZimeEngine`.
+/// Generate a single Phase 3 sample from explicit raw keystrokes (`keys`) by running the real
+/// `ZimeEngine`. Useful for deterministic golden evaluation sets (e.g. hand-crafted typo slips,
+/// cross-candidate composition, and intentional slang/meme preservation benchmarks).
 #[allow(clippy::too_many_arguments)]
-pub fn generate_training_sample(
+pub fn generate_sample_with_keys(
     engine: &ZimeEngine,
     res: &DecodeResources<'_>,
     tokenizer: Option<&ZimeTokenizer>,
     page_text: &str,
     left_context: &str,
     right_context: &str,
+    keys: &str,
+    clean_keys: Option<&str>,
     target_text: &str,
+    mode: InputMode,
+    has_noise: bool,
+    noise_events: Vec<NoiseEvent>,
     cfg: &DatagenConfig,
-    rng: &mut SplitMix64,
-) -> Option<TrainingSample> {
-    let sim = simulate_keystrokes(engine, target_text, cfg.mode, &cfg.noise, rng)?;
+) -> TrainingSample {
     let hint = ContextHint {
         left_context: left_context.to_string(),
         right_context: right_context.to_string(),
@@ -1101,7 +1217,7 @@ pub fn generate_training_sample(
         page_text: page_text.to_string(),
     };
 
-    let decoded = engine.decode_with_context(&sim.noisy_keys, cfg.top_k, &hint, res);
+    let decoded = engine.decode_with_context(keys, cfg.top_k, &hint, res);
     let mut cand_texts: Vec<String> = Vec::with_capacity(decoded.len());
     let mut seen: HashSet<String> = HashSet::new();
     for c in decoded {
@@ -1119,14 +1235,14 @@ pub fn generate_training_sample(
     let compressed = compress_candidates(&cand_texts, cfg.top_k);
     let prompt = format!(
         "<PAGE>{}</PAGE><L>{}</L><R>{}</R><K>{}</K><C>{}</C><O>",
-        page_text, left_context, right_context, sim.noisy_keys, compressed
+        page_text, left_context, right_context, keys, compressed
     );
 
     let (vdyn_stats, target_covered_by_vdyn, vdyn_ids) = if let Some(tok) = tokenizer {
         let vdyn = build_dynamic_vocab(
             engine,
             tok,
-            &sim.noisy_keys,
+            keys,
             &cand_texts,
             page_text,
             left_context,
@@ -1147,15 +1263,15 @@ pub fn generate_training_sample(
         (None, None, None)
     };
 
-    Some(TrainingSample {
+    TrainingSample {
         page: page_text.to_string(),
         left: left_context.to_string(),
         right: right_context.to_string(),
-        keys: sim.noisy_keys,
-        clean_keys: sim.clean_keys,
-        mode: sim.mode,
-        has_noise: sim.has_noise,
-        noise_events: sim.noise_events,
+        keys: keys.to_string(),
+        clean_keys: clean_keys.unwrap_or(keys).to_string(),
+        mode,
+        has_noise,
+        noise_events,
         compressed_candidates: compressed,
         candidates: if cfg.include_raw_candidates {
             cand_texts
@@ -1172,7 +1288,38 @@ pub fn generate_training_sample(
         vdyn_stats,
         target_covered_by_vdyn,
         vdyn_ids,
-    })
+    }
+}
+
+/// Generate a single Phase 3 training/distillation sample by running the real `ZimeEngine`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_training_sample(
+    engine: &ZimeEngine,
+    res: &DecodeResources<'_>,
+    tokenizer: Option<&ZimeTokenizer>,
+    page_text: &str,
+    left_context: &str,
+    right_context: &str,
+    target_text: &str,
+    cfg: &DatagenConfig,
+    rng: &mut SplitMix64,
+) -> Option<TrainingSample> {
+    let sim = simulate_keystrokes(engine, target_text, cfg.mode, &cfg.noise, rng)?;
+    Some(generate_sample_with_keys(
+        engine,
+        res,
+        tokenizer,
+        page_text,
+        left_context,
+        right_context,
+        &sim.noisy_keys,
+        Some(&sim.clean_keys),
+        target_text,
+        sim.mode,
+        sim.has_noise,
+        sim.noise_events,
+        cfg,
+    ))
 }
 
 #[cfg(test)]
@@ -1324,5 +1471,22 @@ mod tests {
         assert!(!sample.candidates.is_empty());
         assert_eq!(sample.target_covered_by_vdyn, Some(true));
         assert!(sample.prompt.contains("<K>zuotijian</K>"));
+    }
+
+    #[test]
+    fn dynamic_vocab_covers_english_bpe_case_and_transpose() {
+        let lex = Lexicon::load_from_str("你\tni\t5000\n好\thao\t5000\n", "rust\t5000\n");
+        let lm = TrigramLM::new();
+        let engine = ZimeEngine::new(EngineConfig::default(), lex, lm, None);
+        let tok = ZimeTokenizer::from_json_str(&sample_vocab_json()).unwrap();
+        let rust_id = tok.token_id("Rust").expect("Rust BPE token exists");
+
+        // Exact lowercase keys in mixed string should unlock TitleCase BPE token "Rust"
+        let v1 = build_dynamic_vocab(&engine, &tok, "nihaorust", &[], "", "", "", 12);
+        assert!(v1.token_ids.contains(&rust_id));
+
+        // Adjacent transposition ("ruts" -> "rust") should also unlock "Rust"
+        let v2 = build_dynamic_vocab(&engine, &tok, "ruts", &[], "", "", "", 12);
+        assert!(v2.token_ids.contains(&rust_id));
     }
 }
