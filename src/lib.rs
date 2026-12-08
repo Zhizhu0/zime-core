@@ -9,6 +9,7 @@ pub mod input;
 pub mod lattice;
 pub mod lexicon;
 pub mod lm;
+pub mod phase3;
 pub mod pinyin;
 pub mod s2t;
 pub mod session;
@@ -33,6 +34,12 @@ pub use input::{
 };
 pub use lexicon::{Lexicon, MmapLexicon, LEX_MAGIC_V1};
 pub use lm::TrigramLM;
+pub use phase3::{
+    build_dynamic_vocab, compress_candidates, decompress_candidates, generate_training_sample,
+    simulate_keystrokes, DatagenConfig, DynamicVocab, DynamicVocabStats, InputMode, NoiseConfig,
+    NoiseEvent, NoiseKind, SimulatedKeystrokes, SplitMix64, TokenKind, TrainingSample,
+    ZimeTokenizer,
+};
 pub use pinyin::ShuangpinDecoder;
 pub use s2t::{to_traditional, to_traditional_char};
 pub use session::{CompositionSession, SelectOutcome};

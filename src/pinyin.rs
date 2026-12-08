@@ -168,6 +168,8 @@ pub struct ShuangpinDecoder {
     scheme: ShuangpinScheme,
     pair_cache: HashMap<(char, char), Vec<String>>,
     pair_id_cache: HashMap<(char, char), Vec<u16>>,
+    /// Reverse lookup: Mandarin syllable ID -> canonical 2-key Shuangpin sequence.
+    encode_id_cache: HashMap<u16, (char, char)>,
     /// Single initial key (`'a'..='z'`) -> all Mandarin syllable IDs matching that key in this Shuangpin scheme
     initial_key_syls: [Vec<u16>; 26],
 }
@@ -176,10 +178,13 @@ impl ShuangpinDecoder {
     pub fn new(scheme: ShuangpinScheme) -> Self {
         let mut pair_cache: HashMap<(char, char), Vec<String>> = HashMap::new();
         let mut pair_id_cache: HashMap<(char, char), Vec<u16>> = HashMap::new();
+        let mut encode_id_cache: HashMap<u16, (char, char)> = HashMap::new();
         let mut initial_key_syls: [Vec<u16>; 26] = std::array::from_fn(|_| Vec::new());
 
         // 1. Register explicit zero-initial mappings (e.g. "aa" -> "a", "ah" -> "ang")
-        for (seq, syl) in &scheme.zero_initial {
+        let mut zero_entries: Vec<(&String, &String)> = scheme.zero_initial.iter().collect();
+        zero_entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (seq, syl) in zero_entries {
             let mut it = seq.chars();
             if let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) {
                 let norm = normalize_syllable(syl);
@@ -190,14 +195,19 @@ impl ShuangpinDecoder {
                         ids.push(id);
                         pair_cache.entry(key).or_default().push(norm);
                     }
+                    encode_id_cache.entry(id).or_insert(key);
                 }
             }
         }
 
         // 2. Register all (initial_key, final_key) combinations that form valid Mandarin syllables
-        for (&ik, init_str) in &scheme.initials {
-            for (&fk, final_list) in &scheme.finals {
-                for fin_str in final_list {
+        let mut init_entries: Vec<(&char, &String)> = scheme.initials.iter().collect();
+        init_entries.sort_by_key(|(k, _)| **k);
+        let mut fin_entries: Vec<(&char, &Vec<String>)> = scheme.finals.iter().collect();
+        fin_entries.sort_by_key(|(k, _)| **k);
+        for (&ik, init_str) in init_entries {
+            for (&fk, final_list) in &fin_entries {
+                for fin_str in *final_list {
                     let candidate = normalize_syllable(&format!("{}{}", init_str, fin_str));
                     if let Some(id) = syllable_to_id(&candidate) {
                         let key = (ik.to_ascii_lowercase(), fk.to_ascii_lowercase());
@@ -206,6 +216,7 @@ impl ShuangpinDecoder {
                             ids.push(id);
                             pair_cache.entry(key).or_default().push(candidate);
                         }
+                        encode_id_cache.entry(id).or_insert(key);
                     }
                 }
             }
@@ -241,6 +252,7 @@ impl ShuangpinDecoder {
             scheme,
             pair_cache,
             pair_id_cache,
+            encode_id_cache,
             initial_key_syls,
         }
     }
@@ -277,6 +289,11 @@ impl ShuangpinDecoder {
             .get(&(a.to_ascii_lowercase(), b.to_ascii_lowercase()))
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Encode a Mandarin syllable ID into its canonical 2-key Shuangpin sequence.
+    pub fn encode_syllable(&self, syl_id: u16) -> Option<(char, char)> {
+        self.encode_id_cache.get(&syl_id).copied()
     }
 }
 
