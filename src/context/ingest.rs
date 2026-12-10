@@ -970,9 +970,15 @@ impl ContextIndex {
             for s in 0..=(len - 2) {
                 slices.push((s, s + 2));
             }
+            if len == 4 {
+                slices.push((0, 3));
+                slices.push((1, 4));
+            }
         } else {
             slices.push((0, 2));
-            slices.push((0, 3));
+            for s in 0..=(len - 3) {
+                slices.push((s, s + 3));
+            }
         }
         let sub_boost = (parent_boost * 0.85).min(cfg.max_boost_per_edge);
         for (s, e) in slices {
@@ -1351,7 +1357,7 @@ fn scan_doc_counts(chars: &[char], lexicon: &Lexicon) -> DocCounts {
                         u += 1;
                     }
                     let u_len = u - u_start;
-                    if (2..=4).contains(&u_len) {
+                    if (2..=6).contains(&u_len) {
                         let island: String = orig_run[u_start..u].iter().collect();
                         *counts.oov_run_counts.entry(island).or_insert(0) += 1;
                     }

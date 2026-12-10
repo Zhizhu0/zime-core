@@ -1045,6 +1045,96 @@ impl UserLexiconView {
             && self.jianpin_map.is_empty()
             && self.en_words.is_empty()
     }
+
+    /// Return frequent user-learned Chinese phrase completions whose syllable path strictly
+    /// extends `prefix_syls` by 1..=2 syllables (e.g. `[ha, ji]` -> `哈基米` `[ha, ji, mi]`).
+    pub fn zh_prefix_completions(
+        &self,
+        prefix_syls: &[u16],
+        now_ts: u64,
+        limit: usize,
+    ) -> Vec<(String, Vec<u16>, f64, u64)> {
+        if limit == 0 || prefix_syls.len() < 2 || self.syllable_trie.is_empty() {
+            return Vec::new();
+        }
+        let mut cur = 0u32;
+        for &sid in prefix_syls {
+            let Some(next) = self.syllable_trie.child_of(cur, sid) else {
+                return Vec::new();
+            };
+            cur = next;
+        }
+        let vhl = self.profile.vocab_half_life_secs();
+        let mut path = prefix_syls.to_vec();
+        let mut hits: Vec<(String, Vec<u16>, f64, u64)> = Vec::new();
+
+        fn collect_descendants(
+            trie: &SyllableTrie,
+            profile: &UserProfile,
+            node_idx: u32,
+            extra_depth: usize,
+            vhl: f64,
+            now_ts: u64,
+            path: &mut Vec<u16>,
+            hits: &mut Vec<(String, Vec<u16>, f64, u64)>,
+        ) {
+            if extra_depth >= 2 {
+                return;
+            }
+            for &(sid, child_idx) in &trie.nodes[node_idx as usize].children {
+                path.push(sid);
+                for w in &trie.nodes[child_idx as usize].words {
+                    if let Some(zw) = profile.zh_words.iter().find(|z| z.word == w.word) {
+                        let weight = zw.count.value_at(now_ts, vhl);
+                        if zw.count.commits >= 3 && weight >= 2.5 {
+                            hits.push((w.word.clone(), path.clone(), weight, zw.count.commits));
+                        }
+                    }
+                }
+                collect_descendants(
+                    trie,
+                    profile,
+                    child_idx,
+                    extra_depth + 1,
+                    vhl,
+                    now_ts,
+                    path,
+                    hits,
+                );
+                path.pop();
+            }
+        }
+
+        collect_descendants(
+            &self.syllable_trie,
+            &self.profile,
+            cur,
+            0,
+            vhl,
+            now_ts,
+            &mut path,
+            &mut hits,
+        );
+        if hits.is_empty() {
+            return hits;
+        }
+        hits.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+        });
+        let mut deduped: Vec<(String, Vec<u16>, f64, u64)> =
+            Vec::with_capacity(limit.min(hits.len()));
+        for item in hits {
+            if !deduped.iter().any(|d| d.0 == item.0) {
+                deduped.push(item);
+                if deduped.len() >= limit {
+                    break;
+                }
+            }
+        }
+        deduped
+    }
 }
 
 pub fn is_valid_ascii_completion(s: &str) -> bool {

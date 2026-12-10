@@ -378,9 +378,9 @@ impl ZimeEngine {
                     if chars.len() == seg.syl_ids.len() {
                         let cur_freq = self.primary_trie_word_freq(&seg.text, &seg.syl_ids);
                         let pack_approves = active_packs
-                            .map(|p| p.has_explicit_reading(&seg.text, &seg.syl_ids))
+                            .map(|p| p.approves_standard_reading(&seg.text, &seg.syl_ids))
                             .unwrap_or(false);
-                        if cur_freq.is_none() || !pack_approves {
+                        if !pack_approves {
                             let min_std_freq = match cur_freq {
                                 None => 1,
                                 Some(cf) => cf.saturating_mul(5).div_ceil(2),

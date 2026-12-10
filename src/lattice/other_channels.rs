@@ -1310,13 +1310,14 @@ pub(super) fn emit_user_prefix_completions_at(
         let has_digit_or_sep = cand
             .bytes()
             .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'/'));
-        let in_base_en = ctx.lexicon.en_words.contains_key(&cand_lower);
-        let is_custom_or_compound = has_digit_or_sep || !in_base_en;
+        let has_upper = cand.bytes().any(|b| b.is_ascii_uppercase());
+        let is_compound = has_digit_or_sep || has_upper;
         let in_unigrams = up.unigrams.contains_key(&cand_lower);
 
-        let typo_score = if !is_custom_or_compound {
-            // Standard English dictionary words need stronger frequency & 4+ char prefix
-            // so they never hijack normal Chinese pinyin (`shou`, `win`, `nihao`).
+        let typo_score = if !is_compound {
+            // Plain all-lowercase alphabetic words (whether in base EN dict or custom)
+            // remain visible as secondary completion candidates when frequent enough,
+            // marked `is_abbr = true` so they stay on Page 1 without hijacking Chinese at Rank #1.
             if span_len < 4 || commits < 3 || weight < 2.5 {
                 continue;
             }
@@ -1346,7 +1347,7 @@ pub(super) fn emit_user_prefix_completions_at(
             reading_log_prob: 0.0,
             typo_score,
             is_typo: false,
-                            is_abbr: false,
+            is_abbr: !is_compound,
         });
     }
 }

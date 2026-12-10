@@ -122,6 +122,9 @@ pub struct DictPackIndex {
     /// Explicit-pinyin Chinese pack boost keyed by `(word, syllable_ids)` so polyphone packs
     /// (e.g. `不了 -> bu liao`) NEVER boost unrelated/mispronounced readings (`不了 -> bu le`).
     pub zh_reading_boost: HashMap<(String, Vec<u16>), f64>,
+    /// Explicit standard readings approved by normal/polyphone packs (excluding mispronunciation
+    /// tolerance packs like `cuoyin`), which must not be flagged as mispronunciations.
+    pub zh_approved_readings: HashSet<(String, Vec<u16>)>,
     /// Word-level Chinese pack boost for entries loaded WITHOUT an explicit pinyin column.
     pub zh_unconstrained_boost: HashMap<String, f64>,
     /// Characters referenced by pack entries so base-lexicon truncation never drops rare domain chars.
@@ -158,13 +161,23 @@ impl DictPackIndex {
         }
         self.zh_display_word.get(word).map(|s| s.as_str())
     }
-    /// Returns true if an active pack explicitly declared `(word, syl_ids)` as a valid reading.
+    /// Returns true if an active pack explicitly declared `(word, syl_ids)` as a reading.
     #[inline]
     pub fn has_explicit_reading(&self, word: &str, syl_ids: &[u16]) -> bool {
         !syl_ids.is_empty()
             && self
                 .zh_reading_boost
                 .contains_key(&(word.to_string(), syl_ids.to_vec()))
+    }
+
+    /// Returns true if an active non-mispronunciation pack explicitly approved `(word, syl_ids)`
+    /// as a valid standard reading (so auto mispronunciation annotation must not override it).
+    #[inline]
+    pub fn approves_standard_reading(&self, word: &str, syl_ids: &[u16]) -> bool {
+        !syl_ids.is_empty()
+            && self
+                .zh_approved_readings
+                .contains(&(word.to_string(), syl_ids.to_vec()))
     }
 
     #[inline]
@@ -546,6 +559,9 @@ impl DictPackManager {
                             })
                             .or_insert(entry_boost);
                         if entry.pinyin.is_some() {
+                            let id_lower = pack.id.to_ascii_lowercase();
+                            let is_mispron_pack = id_lower.contains("cuoyin")
+                                || id_lower.contains("mispron");
                             for syl_path in &paths {
                                 idx.zh_reading_boost
                                     .entry((entry.word.clone(), syl_path.clone()))
@@ -553,6 +569,10 @@ impl DictPackManager {
                                         *v = (v.max(entry_boost) + multi_pack_bonus).min(cap);
                                     })
                                     .or_insert(entry_boost);
+                                if !is_mispron_pack && entry.display_text.is_none() {
+                                    idx.zh_approved_readings
+                                        .insert((entry.word.clone(), syl_path.clone()));
+                                }
                             }
                         } else {
                             idx.zh_unconstrained_boost

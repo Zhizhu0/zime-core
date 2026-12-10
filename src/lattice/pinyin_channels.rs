@@ -796,6 +796,69 @@ fn emit_trie_node_words(
     }
 }
 
+/// Emit trailing frequent-phrase prefix completions from `UserLexiconView` (e.g. typing `haji`
+/// surfaces frequently used `哈基米` when `哈基米` is in `user_profile.zh_words`).
+/// When `lexicon` already has an exact multi-char dictionary word at `syl_path` (e.g. `nihao` -> `你好`),
+/// completions are marked `is_abbr = true` so the exact word stays Rank #1 while the completion
+/// appears right behind it.
+#[allow(clippy::too_many_arguments)]
+fn emit_user_zh_prefix_completions(
+    ctx: &LatticeBuildCtx<'_>,
+    start: usize,
+    end: usize,
+    syl_path: &[u16],
+    syl_lens: &[u8],
+    channel: ChannelKind,
+    out: &mut Vec<LatticeEdge>,
+) {
+    let Some(user) = ctx.user else {
+        return;
+    };
+    let completions = user.zh_prefix_completions(syl_path, ctx.now_ts, 3);
+    if completions.is_empty() {
+        return;
+    }
+    let primary_has_exact_word = {
+        let pt = ctx.lexicon.primary_trie();
+        let mut cur = 0u32;
+        let mut ok = true;
+        for &sid in syl_path {
+            if let Some(next) = pt.child_of(cur, sid) {
+                cur = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        ok && pt.word_count(cur) > 0
+    };
+    let (is_abbr, typo_score) = if primary_has_exact_word {
+        (true, -1.5)
+    } else {
+        (false, -0.8)
+    };
+    for (word, full_syls, _weight, _commits) in completions {
+        let tid = ctx.lm.get_id(&word);
+        let cids = chinese_char_ids(&word, ctx.char_lm);
+        out.push(LatticeEdge {
+            start,
+            end,
+            text: word.clone(),
+            lm_token: word,
+            lm_token_id: tid,
+            char_lm_ids: cids,
+            syl_ids: full_syls,
+            syl_lens: syl_lens.to_vec(),
+            channel,
+            lex_log_prob: 0.0,
+            reading_log_prob: 0.0,
+            typo_score,
+            is_typo: false,
+            is_abbr,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dfs_shuangpin(
     ctx: &LatticeBuildCtx<'_>,
@@ -866,6 +929,17 @@ fn dfs_shuangpin(
         }
     }
     if pos >= n {
+        if depth >= 2 && typos_used == 0 && !is_t9 {
+            emit_user_zh_prefix_completions(
+                ctx,
+                start,
+                n,
+                syl_path,
+                syl_lens,
+                ChannelKind::Shuangpin,
+                out,
+            );
+        }
         return;
     }
 
@@ -1690,6 +1764,17 @@ fn dfs_quanpin(
         }
     }
     if pos >= n || (is_t9 && depth >= 4) || out.len() >= edge_cap {
+        if pos >= n && depth >= 2 && typos_used == 0 && abbr_used == 0 && !is_t9 {
+            emit_user_zh_prefix_completions(
+                ctx,
+                start,
+                n,
+                syl_path,
+                syl_lens,
+                ChannelKind::Quanpin,
+                out,
+            );
+        }
         return;
     }
 

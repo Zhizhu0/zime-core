@@ -251,3 +251,158 @@ fn test_exact_full_span_dict_words_not_crowded_out_by_single_char_splices() {
         "pure Quanpin `shitu` should recall 识图 on Page 1, got {page1_qp:?}"
     );
 }
+
+#[test]
+fn test_pack_approved_polyphone_reading_not_misannotated() {
+    use zime_core::DictPackManager;
+
+    let base_tsv = "调\tdiao\t400000\n调\ttiao\t350000\n了\tle\t500000\n调了\tdiao le\t12955\n";
+    let lexicon = Lexicon::from_dict_strs(&[(base_tsv, false)], &[], 3000);
+    let mut cfg = EngineConfig::default();
+    cfg.decoder.annotate_mispronunciation = true;
+    let engine = ZimeEngine::new(cfg, lexicon, TrigramLM::new(), None);
+
+    let mut packs = DictPackManager::new();
+    packs
+        .load_pack_from_str(
+            "polyphone_fixes".to_string(),
+            "调了\ttiao le\t3948\n",
+            None,
+            true,
+            3.6,
+            engine.lexicon(),
+            6.0,
+        )
+        .expect("load polyphone_fixes");
+
+    let res = DecodeResources {
+        dict_packs: Some(packs.index()),
+        ..DecodeResources::default()
+    };
+    let cands = engine.decode("tnle", 5, &res);
+    let tiaole = cands
+        .iter()
+        .find(|c| c.text == "调了")
+        .expect("调了 should appear for tnle");
+    assert_eq!(
+        tiaole.display_text, None,
+        "Pack-approved reading `调了 (tiao le)` must not be annotated as 调（diao）了"
+    );
+}
+
+#[test]
+fn test_pure_quanpin_exact_beats_symbol_plus_abbr_word() {
+    let engine = load_readonly_engine();
+    let mut cfg_qp = engine.config().clone();
+    cfg_qp.channels.shuangpin.enabled = false;
+    cfg_qp.channels.quanpin.enabled = true;
+    let engine_qp = engine.with_config(cfg_qp);
+
+    let cands = engine_qp.decode("nani", 5, &DecodeResources::default());
+    assert!(
+        !cands.is_empty(),
+        "pure Quanpin `nani` must produce candidates"
+    );
+    assert_ne!(
+        cands[0].text, "，爱你",
+        "pure Quanpin `nani` must not let Symbol+abbr `，爱你` steal Rank #1, got {:?}",
+        cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(
+        cands[0]
+            .segments
+            .iter()
+            .all(|s| s.channel == ChannelKind::Quanpin && !s.is_abbr && !s.is_typo),
+        "Rank #1 for `nani` should be exact non-abbreviated Quanpin, got {:?}",
+        cands[0]
+    );
+}
+
+#[test]
+fn test_user_zh_and_en_prefix_completions_rank_fairly() {
+    let engine = load_readonly_engine();
+    let now_ts = 1_796_890_000u64;
+    let mut profile = UserProfile::default();
+    for _ in 0..10 {
+        profile.add_or_boost_zh_word("哈基米", "ha ji mi", 2.0, now_ts);
+        profile.add_or_boost_en_word("hajimi", 2.0, now_ts);
+        profile.add_or_boost_zh_word("你好世界", "ni hao shi jie", 2.0, now_ts);
+    }
+    for _ in 0..4 {
+        profile.add_or_boost_en_word("zime4windows", 2.0, now_ts);
+    }
+    let view = UserLexiconView::build(profile, engine.lexicon());
+    let res = DecodeResources {
+        user: Some(&view),
+        now_ts,
+        ..DecodeResources::default()
+    };
+
+    // 1. `haji`: frequent user Chinese phrase `哈基米` completes at Rank #1;
+    //    `hajimi` remains available as a secondary candidate without hijacking Chinese!
+    let cands = engine.decode("haji", 7, &res);
+    assert_eq!(
+        cands[0].text, "哈基米",
+        "typing `haji` should complete frequent user Chinese phrase `哈基米` at Rank #1, got {:?}",
+        cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(
+        cands.iter().skip(1).any(|c| c.text == "hajimi"),
+        "typing `haji` should still keep user English word `hajimi` visible as a secondary candidate, got {:?}",
+        cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 2. `nihao` (exact base dictionary word `你好`): `你好` stays Rank #1 while `你好世界` completes behind it!
+    let nihao_cands = engine.decode("nihc", 7, &res);
+    assert_eq!(
+        nihao_cands[0].text, "你好",
+        "exact dictionary word `你好` must remain Rank #1 ahead of completion `你好世界`, got {:?}",
+        nihao_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(
+        nihao_cands.iter().skip(1).any(|c| c.text == "你好世界"),
+        "frequent user phrase `你好世界` should appear as a secondary completion on `nihc`, got {:?}",
+        nihao_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 3. Code/brand compounds with digits/separators/uppercase still complete at Rank #1
+    let comp_cands = engine.decode("zime", 5, &res);
+    assert!(
+        comp_cands.iter().any(|c| c.text == "zime4windows"),
+        "code/brand compound `zime4windows` should still complete on `zime`, got {:?}",
+        comp_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_page_context_extracts_3char_oov_from_longer_uncovered_run() {
+    let engine = load_readonly_engine();
+    let mut ctx = ContextIndex::new_for_lexicon(engine.lexicon());
+    ctx.ingest_document(
+        "今天看到一个叫哈基朱猫的视频非常搞笑",
+        engine.lexicon(),
+        &ContextConfig::default(),
+    );
+    let res = DecodeResources {
+        context: Some(&ctx),
+        ..DecodeResources::default()
+    };
+
+    let cands = engine.decode("hajivu", 5, &res);
+    assert_eq!(
+        cands[0].text, "哈基朱",
+        "3-char OOV `哈基朱` embedded in 4..6-char uncovered run must be indexed and ranked #1 for `hajivu`, got {:?}",
+        cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_exact_dict_word_shuangle_beats_single_char_splice_shuangle() {
+    let engine = load_readonly_engine();
+    let cands = engine.decode("ulle", 5, &DecodeResources::default());
+    assert_eq!(
+        cands[0].text, "爽了",
+        "Exact dict word `爽了` should outrank single-char splice `双了` for `ulle`, got {:?}",
+        cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}

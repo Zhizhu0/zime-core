@@ -1802,6 +1802,32 @@ fn extract_unique_candidates(
             }
         }
     }
+    // Never let a plain all-lowercase English prefix completion (`is_abbr == true`, e.g. `haji -> hajimi`)
+    // hijack Rank #1 when a non-typo Chinese candidate (`哈基米` / `哈基`) exists, while keeping the
+    // English completion visible right behind it on Page 1.
+    if unique.len() >= 2 {
+        let top_is_abbr_en = !unique[0].segments.is_empty()
+            && unique[0]
+                .segments
+                .iter()
+                .all(|s| s.channel == ChannelKind::English && !s.is_typo)
+            && unique[0].segments.iter().any(|s| s.is_abbr);
+        if top_is_abbr_en {
+            if let Some(zh_idx) = unique.iter().enumerate().skip(1).find_map(|(idx, c)| {
+                let all_zh = !c.segments.is_empty()
+                    && c.segments.iter().all(|s| {
+                        matches!(
+                            s.channel,
+                            ChannelKind::Shuangpin | ChannelKind::Quanpin | ChannelKind::Jianpin
+                        ) && !s.is_typo
+                    });
+                all_zh.then_some(idx)
+            }) {
+                let best_zh = unique.remove(zh_idx);
+                unique.insert(0, best_zh);
+            }
+        }
+    }
     // Never let an abbreviated Chinese candidate (partial-initial Quanpin/Shuangpin like
     // `zhu -> z+hu = 租户` / `shui -> s+hui = 社会`, or Jianpin in pure Quanpin mode)
     // take Rank #1 when a complete, exact, non-typo, non-abbreviated pinyin candidate
@@ -1812,7 +1838,10 @@ fn extract_unique_candidates(
             && unique[0].segments.iter().all(|s| {
                 matches!(
                     s.channel,
-                    ChannelKind::Shuangpin | ChannelKind::Quanpin | ChannelKind::Jianpin
+                    ChannelKind::Shuangpin
+                        | ChannelKind::Quanpin
+                        | ChannelKind::Jianpin
+                        | ChannelKind::Symbol
                 ) && !s.is_typo
             })
             && unique[0].segments.iter().any(|s| {
@@ -1953,6 +1982,44 @@ fn extract_unique_candidates(
                 unique.extend(multi_seg);
                 if unique.len() > top_k {
                     unique.truncate(top_k);
+                }
+            }
+            // If Rank #1 is an unboosted all-single-char Chinese splice (e.g. `双`+`了`) that only
+            // beat an exact full-span multi-char dictionary word (e.g. `爽了`) via char-LM / EOS
+            // bias, even though the word-level 3-gram LM prefers the cohesive dictionary word,
+            // promote the best such exact dictionary word to Rank #1. Context-backed splices
+            // (e.g. `买了两` + `双了`) naturally keep higher word-LM and stay untouched.
+            let top_is_unboosted_char_splice = unique[0].segments.len() >= 2
+                && unique[0].segments.iter().all(|s| {
+                    matches!(s.channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
+                        && !s.is_typo
+                        && !s.is_abbr
+                        && s.text.chars().count() == 1
+                        && s.user_score <= 0.0
+                        && s.ctx_score <= 0.0
+                        && s.pack_score <= 0.0
+                });
+            if top_is_unboosted_char_splice {
+                let splice_word_score: f64 = unique[0]
+                    .segments
+                    .iter()
+                    .map(|s| s.lm_score + s.lex_score)
+                    .sum();
+                if let Some((best_idx, _)) = unique
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, c)| is_exact_full_zh_dict_word(c))
+                    .filter_map(|(idx, c)| {
+                        let s = &c.segments[0];
+                        let wscore =
+                            s.lm_score + s.lex_score + s.user_score + s.ctx_score + s.pack_score;
+                        (wscore > splice_word_score).then_some((idx, c.score))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                {
+                    let best_word = unique.remove(best_idx);
+                    unique.insert(0, best_word);
                 }
             }
         }
