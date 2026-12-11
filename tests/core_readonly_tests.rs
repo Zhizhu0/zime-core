@@ -406,3 +406,79 @@ fn test_exact_dict_word_shuangle_beats_single_char_splice_shuangle() {
         cands.iter().map(|c| &c.text).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_isolated_opener_and_trailing_abbr_not_penalized_by_eos() {
+    let zh = "\
+单身\tdan shen\t200000
+但是\tdan shi\t500000
+神经\tshen jing\t100000
+吧\tba\t300000
+把\tba\t500000
+";
+    let lex = Lexicon::from_dict_strs(&[(zh, false)], &[], 3000);
+    let mut lm = TrigramLM::new();
+    let mut char_lm = TrigramLM::new();
+
+    // `但是` is much more frequent than `单身`, but always continues mid-sentence (never ends at `</s>`),
+    // whereas `单身` frequently ends sentences directly at `</s>`.
+    for _ in 0..80 {
+        lm.add_sentence(&["但是", "神经", "吧"]);
+        char_lm.add_sentence(&["但", "是", "神", "经", "吧"]);
+    }
+    for _ in 0..20 {
+        lm.add_sentence(&["单身"]);
+        char_lm.add_sentence(&["单", "身"]);
+    }
+    for _ in 0..40 {
+        lm.add_sentence(&["把", "单身"]);
+        char_lm.add_sentence(&["把", "单", "身"]);
+    }
+
+    let cfg = EngineConfig::default();
+    let sp_engine = ZimeEngine::new(cfg.clone(), lex, lm, Some(char_lm));
+
+    // 1. Shuangpin trailing-initial abbreviation `dju` (`dan` + `sh`): `但是` must rank #1 over `单身`.
+    let sp_cands = sp_engine.decode("dju", 5, &DecodeResources::default());
+    assert_eq!(
+        sp_cands[0].text, "但是",
+        "isolated trailing-abbr `dju` should rank `但是` #1 over `单身`, got {:?}",
+        sp_cands.iter().map(|c| (&c.text, c.score, c.eos_lm_score)).collect::<Vec<_>>()
+    );
+
+    // 2. Pure Quanpin trailing-initial abbreviation `dans` (`dan` + `s`): `但是` must rank #1 over `单身`.
+    let mut qp_cfg = cfg;
+    qp_cfg.channels.shuangpin.enabled = false;
+    let qp_engine = sp_engine.with_config(qp_cfg);
+    let qp_cands = qp_engine.decode("dans", 5, &DecodeResources::default());
+    assert_eq!(
+        qp_cands[0].text, "但是",
+        "isolated trailing-abbr `dans` should rank `但是` #1 over `单身`, got {:?}",
+        qp_cands.iter().map(|c| (&c.text, c.score, c.eos_lm_score)).collect::<Vec<_>>()
+    );
+
+    // 3. Fresh clause after comma (`left_context` ending in punctuation): `但是` still ranks #1.
+    let comma_hint = ContextHint {
+        left_context: "神经，".to_string(),
+        ..Default::default()
+    };
+    let comma_cands = sp_engine.decode_with_context("dju", 5, &comma_hint, &DecodeResources::default());
+    assert_eq!(
+        comma_cands[0].text, "但是",
+        "fresh clause after comma should still rank `但是` #1, got {:?}",
+        comma_cands.iter().map(|c| (&c.text, c.score, c.eos_lm_score)).collect::<Vec<_>>()
+    );
+
+    // 4. Mid-utterance completion with non-punctuation left context (`神经` + `ba`):
+    //    `<EOS>` still identifies sentence-final particle `吧` over higher-unigram `把`.
+    let ctx_hint = ContextHint {
+        left_context: "神经".to_string(),
+        ..Default::default()
+    };
+    let particle_cands = sp_engine.decode_with_context("ba", 5, &ctx_hint, &DecodeResources::default());
+    assert_eq!(
+        particle_cands[0].text, "吧",
+        "left context `神经` + `ba` must still rank sentence-final particle `吧` #1, got {:?}",
+        particle_cands.iter().map(|c| (&c.text, c.score, c.eos_lm_score)).collect::<Vec<_>>()
+    );
+}

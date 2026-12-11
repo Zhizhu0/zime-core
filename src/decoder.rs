@@ -1354,7 +1354,7 @@ pub fn decode_lattice_full(
         lattice,
         &dctx,
         active_right,
-        history.prev1_char.is_some(),
+        history,
     );
     terminal.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -1549,6 +1549,13 @@ fn precompute_edge_metas(
     }
 }
 
+/// Returns true when the preceding left-context character ends a sentence or clause
+/// (punctuation or whitespace), meaning the current input begins a fresh clause.
+#[inline]
+fn is_clause_boundary_char(ch: char) -> bool {
+    ch.is_whitespace() || "，。？！；：、,.?!;:()（）\"\"''“”‘’《》【】「」『』—…·".contains(ch)
+}
+
 /// Score right boundary at `pos == n`: either `right_context` transitions (mid-sentence) or `<EOS>`.
 fn score_terminal_nodes(
     final_bucket: &[BeamNode],
@@ -1556,9 +1563,14 @@ fn score_terminal_nodes(
     lattice: &Lattice,
     dctx: &DecodeCtx<'_>,
     active_right: Option<&RightContextTargets>,
-    has_left_ctx: bool,
+    history: &DecoderHistory,
 ) -> Vec<(f64, f64, BeamNode)> {
     let n = lattice.len;
+    let has_left_ctx = history.prev1_char.is_some();
+    let starts_new_clause = history
+        .prev1_char
+        .map(is_clause_boundary_char)
+        .unwrap_or(true);
     let eos = dctx.lm.eos_id();
     let ceos = dctx.char_lm.map(|m| m.eos_id()).unwrap_or(0);
     let eos_word_uni = dctx.lm.unigram_prob_id(eos, "");
@@ -1646,12 +1658,14 @@ fn score_terminal_nodes(
                 } else {
                     0.0
                 };
-                let last_edge_chars = lattice
+                let last_edge = lattice
                     .edges_from
                     .get(node.edge_pos as usize)
-                    .and_then(|v| v.get(node.edge_idx as usize))
-                    .map(|e| e.text.chars().count())
-                    .unwrap_or(0);
+                    .and_then(|v| v.get(node.edge_idx as usize));
+                let last_edge_chars = last_edge.map(|e| e.text.chars().count()).unwrap_or(0);
+                let last_is_abbr = last_edge.map(|e| e.is_abbr).unwrap_or(false);
+                let is_single_segment =
+                    node.parent != ROOT_PARENT && arena[node.parent as usize].parent == ROOT_PARENT;
                 let prev_edge_chars = if node.parent != ROOT_PARENT {
                     let pnode = arena[node.parent as usize];
                     if pnode.parent != ROOT_PARENT {
@@ -1711,7 +1725,17 @@ fn score_terminal_nodes(
                     word_eos + char_eos
                 };
                 if !ends_with_punct && node.prev_channel != Some(ChannelKind::Symbol) {
-                    if eff_eos < -7.5 {
+                    // An isolated single-segment word at the start of a fresh utterance/clause
+                    // (e.g. typing `dju`/`dans`/`yushi` for `但是`/`于是` without continuing yet),
+                    // or a path ending in an incomplete trailing-initial abbreviation (`is_abbr`),
+                    // is NOT guaranteed to be a sentence ending. Floor `<EOS>` at `neutral_eos`
+                    // so non-final words (conjunctions/prepositions like `但是`, `因为`, `于是`)
+                    // are never penalized below neutral for not ending a sentence, while cohesive
+                    // phrases (`找出来`, `放反了`, `你好`, `曲线`) keep their natural `<EOS>` score.
+                    let defer_eos_penalty = (is_single_segment && starts_new_clause) || last_is_abbr;
+                    if defer_eos_penalty && eff_eos < neutral_eos {
+                        eff_eos = neutral_eos;
+                    } else if eff_eos < -7.5 {
                         eff_eos = -7.5 + 0.35 * (eff_eos + 7.5);
                     } else if ends_with_single_char_pair
                         && !is_final_particle
