@@ -9,6 +9,7 @@ pub mod input;
 pub mod lattice;
 pub mod lexicon;
 pub mod lm;
+pub mod neural_lm;
 pub mod phase3;
 pub mod pinyin;
 pub mod s2t;
@@ -34,6 +35,7 @@ pub use input::{
 };
 pub use lexicon::{Lexicon, MmapLexicon, LEX_MAGIC_V1};
 pub use lm::TrigramLM;
+pub use neural_lm::{NeuralDecodeCtx, NlmState, ZimeNeuralLM, ZimeNlmConfig, ZNLM_MAGIC_V1};
 pub use phase3::{
     build_dynamic_vocab, compress_candidates, decompress_candidates, generate_sample_with_keys,
     generate_training_sample, simulate_keystrokes, DatagenConfig, DynamicVocab, DynamicVocabStats,

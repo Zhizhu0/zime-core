@@ -482,3 +482,49 @@ fn test_isolated_opener_and_trailing_abbr_not_penalized_by_eos() {
         particle_cands.iter().map(|c| (&c.text, c.score, c.eos_lm_score)).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_page_context_no_cross_word_oov_slice_hijacking_feishu_daka() {
+    let base_engine = load_readonly_engine();
+    let mut qp_cfg = base_engine.config().clone();
+    qp_cfg.channels.shuangpin.enabled = false;
+    qp_cfg.channels.quanpin.enabled = true;
+    let engine = base_engine.with_config(qp_cfg);
+
+    let page_text = "\
+上班打卡提醒
+快到上班时间了，别忘了打卡哦~
+去打卡
+上班打卡提醒
+再不打卡就要迟到了，快去打卡吧~
+去打卡
+上班极速打卡成功
+打卡时间：09:43
+打卡地址：平塘路110号";
+    let hotwords = vec![
+        "上班打卡提醒".to_string(),
+        "快到上班时间了，别忘了打卡哦~".to_string(),
+        "再不打卡就要迟到了，快去打卡吧~".to_string(),
+        "上班极速打卡成功".to_string(),
+    ];
+    let ctx = ContextIndex::build(
+        page_text,
+        &hotwords,
+        engine.lexicon(),
+        &ContextConfig::default(),
+    );
+    assert!(
+        !ctx.zh_boost.contains_key("班打卡"),
+        "cross-word slice `班打卡` from `上班打卡提醒` must NEVER be indexed as an OOV word"
+    );
+    let res = DecodeResources {
+        context: Some(&ctx),
+        ..DecodeResources::default()
+    };
+    let cands = engine.decode("zbdkjiuycdl", 5, &res);
+    assert_eq!(
+        cands[0].text, "再不打卡就要迟到了",
+        "pure Quanpin `zbdkjiuycdl` with Feishu screen context must rank `再不打卡就要迟到了` #1, got {:?}",
+        cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+}

@@ -2318,7 +2318,7 @@ fn reconstruct_segments(
     segments
 }
 
-fn extract_edge_raw_parts(edge: &LatticeEdge, lattice: &Lattice) -> Vec<String> {
+pub(crate) fn extract_edge_raw_parts(edge: &LatticeEdge, lattice: &Lattice) -> Vec<String> {
     if !edge.syl_lens.is_empty() {
         let mut parts = Vec::with_capacity(edge.syl_lens.len());
         let mut pos = edge.start;

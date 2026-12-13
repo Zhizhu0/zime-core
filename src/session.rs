@@ -93,6 +93,14 @@ impl CompositionSession {
         self.tokens.len().saturating_sub(self.cursor)
     }
 
+    pub fn remaining_tokens(&self) -> &[InputToken] {
+        if self.cursor >= self.tokens.len() {
+            &[]
+        } else {
+            &self.tokens[self.cursor..]
+        }
+    }
+
     pub fn committed_text(&self) -> String {
         self.committed_segments
             .iter()

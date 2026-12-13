@@ -533,6 +533,15 @@ impl ContextIndex {
                         for &c in &simp_chars {
                             if !lexicon.is_high_freq_stop_char(c) {
                                 self.protected_chars.insert(c);
+                                // Mild single-char boost for uncommon chars appearing in page
+                                // hotwords (e.g. `钰` in `钰子一`) so typing `yu` brings it to Page 1.
+                                let mut buf = [0u8; 4];
+                                let cs = c.encode_utf8(&mut buf);
+                                let char_boost = (cfg.hotword_boost * 0.50).min(3.8);
+                                self.zh_boost
+                                    .entry(cs.to_string())
+                                    .and_modify(|v| *v = v.max(char_boost))
+                                    .or_insert(char_boost);
                             }
                         }
                         for w in simp_chars.windows(2) {
@@ -950,8 +959,34 @@ impl ContextIndex {
         }
     }
 
-    /// Index OOV 2..=3 char subwords/prefixes of an OOV 3..=6 char CJK term (e.g. `基米斗` -> `基米`, `米斗`)
-    /// so users can type a prefix or shortened form of a screen/context proper noun as a single dynamic word.
+    /// Compute which character positions in `simp_chars` are covered by any `>= 2`-char dictionary word.
+    fn dict_covered_mask(simp_chars: &[char], lexicon: &Lexicon) -> Vec<bool> {
+        let len = simp_chars.len();
+        let mut covered = vec![false; len];
+        let mut buf = String::with_capacity(24);
+        for s in 0..len {
+            buf.clear();
+            buf.push(simp_chars[s]);
+            let max_l = (len - s).min(6);
+            for l in 2..=max_l {
+                buf.push(simp_chars[s + l - 1]);
+                if lexicon.contains_zh_word(&buf) {
+                    for cov in &mut covered[s..s + l] {
+                        *cov = true;
+                    }
+                }
+            }
+        }
+        covered
+    }
+
+    /// Index OOV 2..=3 char subwords/prefixes of an OOV 3..=6 char CJK term (e.g. `基米斗` -> `基米`, `米斗`;
+    /// `哈基朱猫` -> `哈基朱`) so users can type a prefix or shortened form of a screen/context proper noun
+    /// as a single dynamic word.
+    ///
+    /// Crucially, slices whose characters are already completely covered by `>= 2`-char dictionary words
+    /// (e.g. `班打卡` sliced across `上班`+`打卡` inside `上班打卡提醒`) are NEVER indexed as pseudo-OOV words,
+    /// preventing cross-word-boundary garbage slices from hijacking Jianpin/Quanpin decoding.
     fn index_oov_subwords(
         &mut self,
         phrase: &str,
@@ -963,6 +998,11 @@ impl ContextIndex {
         let chars: Vec<char> = phrase.chars().collect();
         let len = chars.len();
         if !(3..=6).contains(&len) || !chars.iter().all(|c| is_cjk_char(*c)) {
+            return;
+        }
+        let simp_chars: Vec<char> = chars.iter().map(|&c| t2s::to_simplified_char(c)).collect();
+        let covered = Self::dict_covered_mask(&simp_chars, lexicon);
+        if covered.iter().all(|&c| c) {
             return;
         }
         let mut slices: Vec<(usize, usize)> = Vec::new();
@@ -982,13 +1022,18 @@ impl ContextIndex {
         }
         let sub_boost = (parent_boost * 0.85).min(cfg.max_boost_per_edge);
         for (s, e) in slices {
+            // Skip any slice fully covered by known dictionary words (cross-word boundary artifacts
+            // like `班打卡` from `上班打卡提醒`), and only index slices containing genuine OOV chars.
+            if covered[s..e].iter().all(|&c| c) {
+                continue;
+            }
             let sub: String = chars[s..e].iter().collect();
             let sub_simp = t2s::to_simplified(&sub);
             let mut sc = sub_simp.chars();
             let first = sc.next().unwrap_or('\0');
             let last = sc.last().unwrap_or(first);
-            if lexicon.is_high_freq_stop_char(first)
-                || lexicon.is_high_freq_stop_char(last)
+            if is_oov_boundary_particle(first)
+                || is_oov_boundary_particle(last)
                 || lexicon.contains_zh_word(&sub_simp)
             {
                 continue;
@@ -1325,15 +1370,41 @@ fn scan_doc_counts(chars: &[char], lexicon: &Lexicon) -> DocCounts {
                                 counts.trad_dict_counts.insert(orig_buf.clone(), 1);
                             }
                         }
-                    } else if len <= 3
-                        && !lexicon.is_high_freq_stop_char(c0)
-                        && !lexicon.is_high_freq_stop_char(last_simp)
-                        && counts.oov_sub_counts.len() < 16_384
-                    {
-                        if let Some(cnt) = counts.oov_sub_counts.get_mut(surface) {
-                            *cnt += 1;
+                    }
+                }
+            }
+
+            // Record repeated OOV 2..=3 char substrings ONLY when at least one character in the
+            // substring is NOT already covered by a dictionary word (preventing cross-word-boundary
+            // artifacts like `班打卡` from `上班打卡提醒` from being promoted as pseudo-OOV nouns).
+            if counts.oov_sub_counts.len() < 16_384 {
+                for s in 0..rlen {
+                    let c0 = simp_run[s];
+                    if lexicon.is_high_freq_stop_char(c0) {
+                        continue;
+                    }
+                    let max_l = (rlen - s).min(3);
+                    for len in 2..=max_l {
+                        let last_simp = simp_run[s + len - 1];
+                        if lexicon.is_high_freq_stop_char(last_simp) {
+                            continue;
+                        }
+                        if covered_by_dict[s..s + len].iter().all(|&c| c) {
+                            continue;
+                        }
+                        let sub_simp: String = simp_run[s..s + len].iter().collect();
+                        if lexicon.contains_zh_word(&sub_simp) {
+                            continue;
+                        }
+                        let surface: String = if has_trad {
+                            orig_run[s..s + len].iter().collect()
                         } else {
-                            counts.oov_sub_counts.insert(surface.clone(), 1);
+                            sub_simp
+                        };
+                        if let Some(cnt) = counts.oov_sub_counts.get_mut(&surface) {
+                            *cnt += 1;
+                        } else if counts.oov_sub_counts.len() < 16_384 {
+                            counts.oov_sub_counts.insert(surface, 1);
                         }
                     }
                 }
@@ -1510,4 +1581,54 @@ fn scan_doc_counts(chars: &[char], lexicon: &Lexicon) -> DocCounts {
     );
 
     counts
+}
+
+/// Grammatical particles that should not form the boundary of an extracted OOV subword
+/// (e.g. skip `的罗` / `钰了`, while allowing name/nickname chars like `钰子` from `钰子一`).
+#[inline]
+fn is_oov_boundary_particle(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '地'
+            | '得'
+            | '了'
+            | '着'
+            | '过'
+            | '吗'
+            | '呢'
+            | '吧'
+            | '啊'
+            | '呀'
+            | '哦'
+            | '嘛'
+            | '是'
+            | '在'
+            | '不'
+            | '和'
+            | '与'
+            | '把'
+            | '被'
+            | '给'
+            | '对'
+            | '从'
+            | '到'
+            | '都'
+            | '也'
+            | '就'
+            | '才'
+            | '很'
+            | '太'
+            | '更'
+            | '最'
+            | '而'
+            | '但'
+            | '却'
+            | '或'
+            | '若'
+            | '如'
+            | '以'
+            | '为'
+            | '之'
+            | '于'
+    )
 }

@@ -9,6 +9,7 @@ use crate::input::{InputToken, KeyboardLayout};
 use crate::lattice::{build_lattice_from_tokens_at, collect_start_single_char_edges};
 use crate::lexicon::Lexicon;
 use crate::lm::TrigramLM;
+use crate::neural_lm::NeuralDecodeCtx;
 use crate::pinyin::{id_to_syllable, ShuangpinDecoder};
 use crate::user_model::UserLexiconView;
 use std::borrow::Cow;
@@ -36,6 +37,7 @@ pub struct DecodeResources<'a> {
     pub context: Option<&'a ContextIndex>,
     pub dict_packs: Option<&'a DictPackIndex>,
     pub emoji: Option<&'a EmojiMapper>,
+    pub neural: Option<NeuralDecodeCtx<'a>>,
     pub now_ts: u64,
 }
 
@@ -514,6 +516,55 @@ impl ZimeEngine {
         cands
     }
 
+    /// Run ONLY the neural-guided lattice beam search on `tokens` (for non-blocking background
+    /// AI suggestion workers without redoing 3-gram/prefix/single-char decoding).
+    pub fn decode_neural_beam_only(
+        &self,
+        tokens: &[InputToken],
+        context: &ContextHint,
+        res: &DecodeResources<'_>,
+    ) -> Vec<Candidate> {
+        let Some(nctx) = res.neural else {
+            return Vec::new();
+        };
+        if tokens.len() < 4 {
+            return Vec::new();
+        }
+        let now_ts = res.now_ts;
+        let active_user = self.active_user(res);
+        let active_profile = active_user.map(|u| &u.profile);
+        let (_left, _right, ctx_idx) = self.resolve_context(context, res.context, res.emoji);
+        let active_ctx = ctx_idx.as_deref();
+        let active_packs = self.active_dict_packs(res);
+
+        let lattice = build_lattice_from_tokens_at(
+            tokens,
+            &self.layout,
+            &self.config,
+            &self.sp_decoder,
+            &self.lexicon,
+            &self.lm,
+            self.char_lm.as_deref(),
+            active_ctx,
+            active_packs,
+            active_user,
+            now_ts,
+        );
+        let mut cands = nctx.model.beam_search_lattice(
+            &lattice,
+            &self.config,
+            active_ctx,
+            active_profile,
+            now_ts,
+            nctx.tokenizer,
+            nctx.base_state,
+            nctx.base_h,
+            nctx.beam_width,
+        );
+        self.annotate_candidates_display(&mut cands, active_packs);
+        cands
+    }
+
     /// Generate a real-IME candidate list combining:
     /// 1. Top full-sentence candidates (`CandidateKind::Full`)
     /// 2. Prefix multi-character words/phrases (`CandidateKind::PrefixWord`)
@@ -572,7 +623,7 @@ impl ZimeEngine {
         );
 
         let effective_full = full_limit.max(1);
-        let full_cands = decode_lattice_full(
+        let coarse_full_cands = decode_lattice_full(
             &lattice,
             &self.config,
             &self.lm,
@@ -585,6 +636,48 @@ impl ZimeEngine {
             now_ts,
             effective_full,
         );
+        let full_cands = if let Some(nctx) = res.neural {
+            if lattice.len >= 4 {
+                let neural_cands = nctx.model.beam_search_lattice(
+                    &lattice,
+                    &self.config,
+                    active_ctx,
+                    active_profile,
+                    now_ts,
+                    nctx.tokenizer,
+                    nctx.base_state,
+                    nctx.base_h,
+                    nctx.beam_width,
+                );
+                if !neural_cands.is_empty() {
+                    let mut merged: Vec<Candidate> = Vec::with_capacity(effective_full);
+                    let mut seen_full: HashSet<String> = HashSet::new();
+                    for c in neural_cands {
+                        if seen_full.insert(c.text.clone()) {
+                            merged.push(c);
+                            if merged.len() >= effective_full {
+                                break;
+                            }
+                        }
+                    }
+                    for c in coarse_full_cands {
+                        if merged.len() >= effective_full {
+                            break;
+                        }
+                        if seen_full.insert(c.text.clone()) {
+                            merged.push(c);
+                        }
+                    }
+                    merged
+                } else {
+                    coarse_full_cands
+                }
+            } else {
+                coarse_full_cands
+            }
+        } else {
+            coarse_full_cands
+        };
 
         let top_first_channel = full_cands
             .first()
