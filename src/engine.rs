@@ -752,9 +752,29 @@ impl ZimeEngine {
         let mut out: Vec<Candidate> = Vec::with_capacity(max_total.min(64));
         let mut seen: HashSet<(String, usize)> = HashSet::new();
 
+        // For long sentences (n >= 9), avoid flooding keys 2/3/4 with low-probability
+        // tail-character variants (e.g. `...隐藏69778`, `...隐藏优试`): keep #1 always, and
+        // allow at most one secondary full sentence only when closely competitive (`gap <= 2.5`).
+        // For medium phrases (6..=8), cap at 3 full candidates and prune noisy tails (`gap > 5.5`).
+        let (max_display_full, max_full_gap) = if n >= 9 {
+            (2usize, 2.5f64)
+        } else if n >= 6 {
+            (3usize, 5.5f64)
+        } else {
+            (usize::MAX, f64::INFINITY)
+        };
+        let best_full_score = full_cands.first().map(|c| c.score).unwrap_or(0.0);
+        let mut emitted_full = 0usize;
+
         for c in full_cands {
+            if emitted_full >= 1
+                && (emitted_full >= max_display_full || (best_full_score - c.score) > max_full_gap)
+            {
+                break;
+            }
             if seen.insert((c.text.clone(), c.consumed_len)) {
                 out.push(c);
+                emitted_full += 1;
                 if out.len() >= max_total {
                     break;
                 }

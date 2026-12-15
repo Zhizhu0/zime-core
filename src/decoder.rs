@@ -460,14 +460,19 @@ fn effective_user_phrase_bonus(raw_phrase_bonus: f64, lm_uni_count: f64, is_subs
 /// IDF-weighted single-char context boost: when a rare/salient Chinese character appears in
 /// screen or surrounding context (`protected_chars`), lift it smoothly without boosting
 /// ubiquitous everyday characters (`的`/`了`/`是`/`把`/`斯`).
+/// Only applies to standalone single-syllable inputs (`is_full_input == true`) or single-char
+/// prefix paging, never to single-char sub-spans inside multi-syllable words (otherwise two
+/// unrelated screen chars like `少`+`饭` or `解`+`吃` stack and hijack cohesive dictionary words
+/// like `烧饭` or `劫持`).
 #[inline]
 fn single_char_ctx_boost(
     ctx: &ContextIndex,
     edge: &LatticeEdge,
     lm_uni_count: f64,
     max_boost: f64,
+    is_full_input: bool,
 ) -> f64 {
-    if edge.is_typo || !is_zh_channel(edge.channel) || max_boost <= 0.0 {
+    if !is_full_input || edge.is_typo || !is_zh_channel(edge.channel) || max_boost <= 0.0 {
         return 0.0;
     }
     let mut chars = edge.text.chars();
@@ -885,7 +890,7 @@ pub fn score_prefix_edge(
     let ctx_score = if config.context.enabled {
         if let Some(ctx) = context_index {
             let direct = (ctx.edge_boost(&edge.text, edge.channel, config.context.max_boost_per_edge)
-                + single_char_ctx_boost(ctx, edge, lm_uni_count, config.context.max_boost_per_edge))
+                + single_char_ctx_boost(ctx, edge, lm_uni_count, config.context.max_boost_per_edge, true))
                 * typo_ext_scale;
             let jp_ng_scale = jianpin_ctx_ngram_scale(edge, is_sp_active) * typo_ext_scale;
             let bi = if is_zh_channel(edge.channel) {
@@ -1423,6 +1428,7 @@ fn precompute_edge_metas(
                     edge,
                     lm_uni_count,
                     dctx.config.context.max_boost_per_edge,
+                    is_full_input,
                 )) * typo_ext_scale
                     * ctx_user_override_scale
             })
@@ -2220,7 +2226,7 @@ fn reconstruct_segments(
         let typo_ext_scale = typo_external_boost_scale(edge);
         let ctx_score = if let Some(ctx) = dctx.active_ctx {
             let direct = (ctx.edge_boost(&edge.text, edge.channel, config.context.max_boost_per_edge)
-                + single_char_ctx_boost(ctx, edge, lm_uni_count, config.context.max_boost_per_edge))
+                + single_char_ctx_boost(ctx, edge, lm_uni_count, config.context.max_boost_per_edge, true))
                 * typo_ext_scale;
             let jp_ng_scale =
                 jianpin_ctx_ngram_scale(edge, lattice.is_sp_active) * typo_ext_scale;

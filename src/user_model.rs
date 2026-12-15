@@ -317,6 +317,72 @@ impl UserProfile {
             .or_insert_with(|| DecayedCount::new(delta, now_ts));
     }
 
+    /// Apply negative feedback when the user explicitly rejects `rejected_word` (which ranked #1
+    /// for `raw_code`) and selects a different candidate instead. Prevents an accidental commit of
+    /// an OOV/auto-learned phrase (e.g. `收写`, `22题交`) from permanently hijacking common words.
+    /// Returns `true` if `zh_words` was structurally modified and the lexicon overlay should rebuild.
+    pub fn demote_rejected_top1(
+        &mut self,
+        raw_code: &str,
+        rejected_word: &str,
+        now_ts: u64,
+    ) -> bool {
+        if rejected_word.is_empty() {
+            return false;
+        }
+        let vhl = self.vocab_half_life_secs();
+        let hl = self.half_life_secs();
+        let mut vocab_changed = false;
+        let mut was_zh_word = false;
+
+        self.zh_words.retain_mut(|w| {
+            if w.word == rejected_word {
+                was_zh_word = true;
+                let cur = w.count.value_at(now_ts, vhl);
+                w.count.weight = cur * 0.4;
+                w.count.commits = w.count.commits.saturating_sub(1);
+                w.count.last_ts = now_ts;
+                if w.count.weight < 0.75 && w.count.commits == 0 {
+                    vocab_changed = true;
+                    return false;
+                }
+                vocab_changed = true;
+            }
+            true
+        });
+
+        if was_zh_word {
+            if let Some(u) = self.unigrams.get_mut(rejected_word) {
+                let cur = u.value_at(now_ts, hl);
+                u.weight = cur * 0.5;
+                u.commits = u.commits.saturating_sub(1);
+                u.last_ts = now_ts;
+                if u.weight < 0.5 && u.commits == 0 {
+                    self.unigrams.remove(rejected_word);
+                }
+            }
+        }
+
+        if raw_code.len() >= 2 {
+            let key = format!("{}\t{}", raw_code.trim().to_ascii_lowercase(), rejected_word);
+            let mut remove_key = false;
+            if let Some(c) = self.code_prefs.get_mut(&key) {
+                let cur = c.value_at(now_ts, hl);
+                c.weight = cur * 0.4;
+                c.commits = c.commits.saturating_sub(1);
+                c.last_ts = now_ts;
+                if c.weight < 0.3 && c.commits == 0 {
+                    remove_key = true;
+                }
+            }
+            if remove_key {
+                self.code_prefs.remove(&key);
+            }
+        }
+
+        vocab_changed
+    }
+
     /// Record a committed token sequence into the personalized time-decaying 1/2/3-gram LM.
     pub fn record_commit_tokens(&mut self, tokens: &[String], now_ts: u64) {
         self.record_commit_tokens_with_history("<s>", "<s>", tokens, now_ts);

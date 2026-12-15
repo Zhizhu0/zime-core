@@ -528,3 +528,80 @@ fn test_page_context_no_cross_word_oov_slice_hijacking_feishu_daka() {
         cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_single_char_ctx_boost_lifts_standalone_char_without_hijacking_multi_char_words() {
+    let engine = load_readonly_engine();
+    let page_text = "出租屋多少块钱一个月 我爸问我 刚刚吃饭 [亲你] 钰子一 发布了新视频";
+    let ctx = ContextIndex::build(
+        page_text,
+        &["钰子一".to_string()],
+        engine.lexicon(),
+        &ContextConfig::default(),
+    );
+    let res = DecodeResources {
+        context: Some(&ctx),
+        ..DecodeResources::default()
+    };
+
+    // 1. Standalone single-syllable input `yu`: rare page char `钰` MUST still be lifted into Top-5!
+    let yu_cands = engine.decode("yu", 6, &res);
+    assert!(
+        yu_cands.iter().take(5).any(|c| c.text == "钰"),
+        "standalone `yu` with `钰子一` on page must lift `钰` into Top-5, got {:?}",
+        yu_cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 2. Multi-syllable cohesive words: scattered screen chars (`少`/`饭`, `亲`) MUST NOT hijack!
+    let shaofan = engine.decode("ucfj", 5, &res);
+    assert_eq!(
+        shaofan[0].text, "烧饭",
+        "`ucfj` must rank `烧饭` #1 despite `少` and `饭` on page, got {:?}",
+        shaofan.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+    let tongqin = engine.decode("tsqb", 5, &res);
+    assert_eq!(
+        tongqin[0].text, "通勤",
+        "`tsqb` must rank `通勤` #1 despite `亲` on page, got {:?}",
+        tongqin.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_demote_rejected_top1_recovers_from_accidental_oov_zh_word() {
+    let engine = load_readonly_engine();
+    let now_ts = 1_797_200_000u64;
+    let mut profile = UserProfile::default();
+    // Simulate an accidental commit of OOV `收写` hijacking `uzxp` (`手写`)
+    profile.add_or_boost_zh_word("收写", "shou xie", 3.5, now_ts);
+    profile.record_code_pref("uzxp", "收写", 1.5, now_ts);
+
+    let view_before = UserLexiconView::build(profile.clone(), engine.lexicon());
+    let res_before = DecodeResources {
+        user: Some(&view_before),
+        now_ts,
+        ..DecodeResources::default()
+    };
+    let before = engine.decode("uzxp", 5, &res_before);
+    assert_eq!(before[0].text, "收写");
+
+    // User rejects `收写` and picks `手写` twice -> `demote_rejected_top1` decays & cures the hijack
+    profile.demote_rejected_top1("uzxp", "收写", now_ts + 1);
+    profile.record_code_pref("uzxp", "手写", 1.5, now_ts + 1);
+    profile.reinforce_unigram("手写", 1.0, now_ts + 1);
+    profile.demote_rejected_top1("uzxp", "收写", now_ts + 2);
+    profile.record_code_pref("uzxp", "手写", 1.5, now_ts + 2);
+
+    let view_after = UserLexiconView::build(profile, engine.lexicon());
+    let res_after = DecodeResources {
+        user: Some(&view_after),
+        now_ts: now_ts + 2,
+        ..DecodeResources::default()
+    };
+    let after = engine.decode("uzxp", 5, &res_after);
+    assert_eq!(
+        after[0].text, "手写",
+        "after rejecting `收写` and selecting `手写`, `uzxp` must recover `手写` #1, got {:?}",
+        after.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+}

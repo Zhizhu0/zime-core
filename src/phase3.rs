@@ -201,6 +201,12 @@ impl ZimeTokenizer {
         }
     }
 
+    /// Half-open token ID range `[start, end)` of single CJK character tokens in the vocabulary.
+    #[inline]
+    pub fn zh_char_id_range(&self) -> (u32, u32) {
+        (self.sym_end, self.zh_end)
+    }
+
     /// Output head only allows `<EOS>`, `Symbol`, `ZhChar`, and `EnSubword`.
     /// Input-only `ByteFallback` and other control tokens are strictly forbidden in `V_dyn`.
     #[inline]

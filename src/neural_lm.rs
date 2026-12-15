@@ -120,20 +120,26 @@ fn neural_edge_prior(
                 p += 0.85 * cb;
             }
         }
-        // Incorporate user dictionary / habit boost (`UserProfile`)
-        if let Some(up) = active_profile {
-            let ub = up.score_boost(
-                "<s>",
-                "<s>",
-                &e.text,
-                now_ts,
-                config.user_model.uni_weight,
-                0.0,
-                0.0,
-                config.user_model.max_boost,
-            ) as f32;
-            if ub > 0.0 {
-                p += 0.7 * ub;
+        // Incorporate user dictionary / habit boost (`UserProfile`), bounded and skipped on
+        // single-char sub-spans so frequent single chars (`在`+`是`, `试点`+`办`) cannot stack
+        // multiple user boosts and override cohesive multi-char words (`再试一次`, `十点半`).
+        let is_full_span = e.start == 0 && e.end == lattice.len;
+        let is_single_char_subspan = !is_full_span && e.text.chars().count() == 1;
+        if !is_single_char_subspan {
+            if let Some(up) = active_profile {
+                let ub = up.score_boost(
+                    "<s>",
+                    "<s>",
+                    &e.text,
+                    now_ts,
+                    config.user_model.uni_weight,
+                    0.0,
+                    0.0,
+                    config.user_model.max_boost,
+                ) as f32;
+                if ub > 0.0 {
+                    p += 0.45 * ub.min(4.5);
+                }
             }
         }
     }
@@ -718,6 +724,25 @@ impl ZimeNeuralLM {
         out
     }
 
+    /// Compute exact full-vocab log-probabilities `log P(id | h_out)` for all tokens (~0.15 ms for 16K×128).
+    pub fn all_log_probs(&self, h_out: &[f32]) -> Vec<f32> {
+        let mut all_logits = vec![0.0f32; self.cfg.vocab_size];
+        self.matvec_i8(self.embed_tokens, h_out, &mut all_logits);
+        let max_v = all_logits
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_exp = 0.0f32;
+        for &v in &all_logits {
+            sum_exp += (v - max_v).exp();
+        }
+        let log_z = max_v + sum_exp.ln();
+        for v in &mut all_logits {
+            *v -= log_z;
+        }
+        all_logits
+    }
+
     /// Compute exact full-vocab log-probability `log P(target_id | h_out)` (~0.15 ms for 16K×128).
     pub fn log_prob_of(&self, h_out: &[f32], target_id: u32) -> f32 {
         let mut all_logits = vec![0.0f32; self.cfg.vocab_size];
@@ -880,9 +905,9 @@ impl ZimeNeuralLM {
             return Vec::new();
         }
 
-        // 2. Per-position diverse edge pruning (keeps primary Shuangpin/Quanpin edges protected
-        //    from Jianpin / English / accidental Number-row collisions).
-        const MAX_EDGES_PER_POS: usize = 4;
+        // 2. Per-position span-diverse edge pruning (keeps primary Shuangpin/Quanpin multi-char
+        //    words protected from being crowded out by single-char sub-spans or Jianpin/EN/Number).
+        const MAX_EDGES_PER_POS: usize = 8;
         let mut pruned_edges: Vec<Vec<(usize, f32, Vec<u32>)>> = vec![Vec::new(); n];
         for pos in 0..n {
             let mut scored: Vec<(usize, f32, f32)> = Vec::new();
@@ -911,46 +936,52 @@ impl ZimeNeuralLM {
             let mut en_count = 0usize;
             let mut jp_count = 0usize;
 
-            for &(ei, pr, _) in &scored {
-                if chosen.len() >= MAX_EDGES_PER_POS {
-                    break;
+            // Two-pass span-bucketed selection: pass 1 guarantees up to 2 edges per distinct
+            // `e.end` (so 3+-char words like `十点半`/`市本级` are never crowded out by 1-char or
+            // 2-char prefixes); pass 2 fills remaining slots up to MAX_EDGES_PER_POS (max 3/end).
+            for pass_end_cap in [2usize, 3usize] {
+                for &(ei, pr, _) in &scored {
+                    if chosen.len() >= MAX_EDGES_PER_POS {
+                        break;
+                    }
+                    let e = &lattice.edges_from[pos][ei];
+                    if seen_key.contains(&(e.end, e.text.as_str())) {
+                        continue;
+                    }
+                    if e.channel == ChannelKind::English && has_zh && en_count >= 1 {
+                        continue;
+                    }
+                    if e.channel == ChannelKind::Jianpin && has_primary_zh && jp_count >= 1 {
+                        continue;
+                    }
+                    if ((e.channel == ChannelKind::Number && (e.end - e.start) <= 1)
+                        || e.channel == ChannelKind::Symbol)
+                        && has_primary_zh
+                        && (e.start..e.end)
+                            .filter(|&k| !lattice.is_sep[k])
+                            .all(|k| lattice.primary_chars[k].is_ascii_alphabetic())
+                    {
+                        continue;
+                    }
+                    let ec = end_counts.entry(e.end).or_insert(0);
+                    if *ec >= pass_end_cap {
+                        continue;
+                    }
+                    seen_key.insert((e.end, e.text.as_str()));
+                    *ec += 1;
+                    if e.channel == ChannelKind::English {
+                        en_count += 1;
+                    }
+                    if e.channel == ChannelKind::Jianpin {
+                        jp_count += 1;
+                    }
+                    let toks = if e.is_separator() {
+                        Vec::new()
+                    } else {
+                        tokenizer.encode(&e.text, false)
+                    };
+                    chosen.push((ei, pr, toks));
                 }
-                let e = &lattice.edges_from[pos][ei];
-                if !seen_key.insert((e.end, e.text.as_str())) {
-                    continue;
-                }
-                if e.channel == ChannelKind::English && has_zh && en_count >= 1 {
-                    continue;
-                }
-                if e.channel == ChannelKind::Jianpin && has_primary_zh && jp_count >= 1 {
-                    continue;
-                }
-                if ((e.channel == ChannelKind::Number && (e.end - e.start) <= 1)
-                    || e.channel == ChannelKind::Symbol)
-                    && has_primary_zh
-                    && (e.start..e.end)
-                        .filter(|&k| !lattice.is_sep[k])
-                        .all(|k| lattice.primary_chars[k].is_ascii_alphabetic())
-                {
-                    continue;
-                }
-                let ec = end_counts.entry(e.end).or_insert(0);
-                if *ec >= 3 {
-                    continue;
-                }
-                *ec += 1;
-                if e.channel == ChannelKind::English {
-                    en_count += 1;
-                }
-                if e.channel == ChannelKind::Jianpin {
-                    jp_count += 1;
-                }
-                let toks = if e.is_separator() {
-                    Vec::new()
-                } else {
-                    tokenizer.encode(&e.text, false)
-                };
-                chosen.push((ei, pr, toks));
             }
             // Guarantee at least one top primary Chinese edge if available at this position
             if has_primary_zh
