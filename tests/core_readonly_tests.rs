@@ -160,7 +160,8 @@ fn test_formatted_preedit_follows_selected_candidate_and_reading_aware_packs() {
     assert_eq!(sess.formatted_preedit_for_candidate(idx_xi_an, '\'', None), "xi'an");
 
     // 3. Explicit-pinyin dict pack (`不了 bu liao`) must NOT boost `不了 bu le`, AND
-    //    `不了` matched via secondary reading `bu le` must auto-annotate as `不了（liao）`.
+    //    `不了` matched via its legitimate base-lexicon reading `bu le` must NOT be falsely
+    //    annotated as `不了（liao）`.
     let mut packs = DictPackManager::new();
     packs
         .load_pack_from_str(
@@ -193,6 +194,16 @@ fn test_formatted_preedit_follows_selected_candidate_and_reading_aware_packs() {
         dict_packs: Some(packs.index()),
         ..DecodeResources::default()
     };
+    let cands_bule = engine.decode("bule", 5, &res);
+    let bule_cand = cands_bule
+        .iter()
+        .find(|c| c.text == "不了")
+        .expect("不了 should appear for bule");
+    assert_eq!(
+        bule_cand.display_text, None,
+        "Legitimate base-lexicon reading `不了 (bu le)` must not be misannotated as 不了（liao）"
+    );
+
     let cands = engine.decode("fabule", 5, &res);
     assert_eq!(cands[0].text, "发布了", "Expected 发布了 #1, got {:?}", cands);
     let fabuliao = cands
@@ -200,9 +211,8 @@ fn test_formatted_preedit_follows_selected_candidate_and_reading_aware_packs() {
         .find(|c| c.text == "发不了")
         .expect("发不了 should appear as secondary candidate");
     assert_eq!(
-        fabuliao.display_text.as_deref(),
-        Some("发不了（liao）"),
-        "Secondary reading `不了 (bu le)` must annotate standard reading `liao`"
+        fabuliao.display_text, None,
+        "Base-lexicon reading `不了 (bu le)` must not be falsely annotated as 发不了（liao）"
     );
 }
 
@@ -603,5 +613,113 @@ fn test_demote_rejected_top1_recovers_from_accidental_oov_zh_word() {
         after[0].text, "手写",
         "after rejecting `收写` and selecting `手写`, `uzxp` must recover `手写` #1, got {:?}",
         after.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_quanpin_no_duplicate_candidates_and_no_split_complete_syllable_prefix() {
+    let base = load_readonly_engine();
+    let mut cfg = base.config().clone();
+    cfg.channels.shuangpin.enabled = false;
+    cfg.channels.quanpin.enabled = true;
+    let engine = base.with_config(cfg);
+    let res = DecodeResources::default();
+
+    let cands = engine.decode_ime_candidates("tangzhe", 5, 20, &res);
+    assert!(
+        !cands.is_empty(),
+        "expected candidates for pure Quanpin `tangzhe`"
+    );
+    assert_eq!(
+        cands[0].text, "躺着",
+        "`tangzhe` must rank `躺着` #1, got {:?}",
+        cands.iter().map(|c| (&c.text, c.consumed_len)).collect::<Vec<_>>()
+    );
+
+    // No duplicate candidate texts across full/prefix/single-char tiers
+    let mut seen = std::collections::HashSet::new();
+    for c in &cands {
+        assert!(
+            seen.insert(c.text.as_str()),
+            "duplicate candidate `{}` in `tangzhe` list: {:?}",
+            c.text,
+            cands.iter().map(|x| (&x.text, x.consumed_len)).collect::<Vec<_>>()
+        );
+    }
+
+    // Complete syllable `zhe` must not be split into single-initial `z` + leftover `he`
+    assert!(
+        !cands.iter().any(|c| c.text == "躺在" || c.text == "堂主"),
+        "`tangzhe` must not emit partial-initial prefix words splitting `zhe`: {:?}",
+        cands.iter().map(|x| (&x.text, x.consumed_len)).collect::<Vec<_>>()
+    );
+
+    // Trailing single-initial (`tangz`) still recalls `躺着`
+    let tangz = engine.decode_ime_candidates("tangz", 5, 10, &res);
+    assert!(
+        tangz.iter().take(5).any(|c| c.text == "躺着"),
+        "`tangz` should still recall `躺着`, got {:?}",
+        tangz.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // Legitimate partial-initial Quanpin words (non-combining consonant / trailing initial) still work
+    let mxian = engine.decode_ime_candidates("mxian", 5, 10, &res);
+    assert!(
+        mxian.iter().take(5).any(|c| c.text == "明显"),
+        "`mxian` should still recall `明显`, got {:?}",
+        mxian.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    let duil = engine.decode_ime_candidates("duil", 5, 10, &res);
+    assert!(
+        duil.iter().take(5).any(|c| c.text == "对了"),
+        "`duil` should still recall `对了`, got {:?}",
+        duil.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_quanpin_multi_partial_initial_zhidfyue() {
+    use zime_core::DictPackManager;
+
+    let base = load_readonly_engine();
+    let mut cfg = base.config().clone();
+    cfg.channels.shuangpin.enabled = false;
+    cfg.channels.quanpin.enabled = true;
+    let engine = base.with_config(cfg);
+
+    // 1. Dictionary-pack phrase with multiple mid-word single-initial abbreviations:
+    //    `zhidfyue` (`zhi` + `d` + `f` + `yue`) -> `质的飞跃`
+    let mut packs = DictPackManager::new();
+    packs
+        .load_pack_from_str(
+            "ext".to_string(),
+            "质的飞跃\tzhi de fei yue\t100\n",
+            None,
+            true,
+            1.0,
+            engine.lexicon(),
+            6.0,
+        )
+        .expect("load dict pack");
+    let res_pack = DecodeResources {
+        dict_packs: Some(packs.index()),
+        ..DecodeResources::default()
+    };
+
+    let cands = engine.decode_ime_candidates("zhidfyue", 5, 10, &res_pack);
+    assert_eq!(
+        cands[0].text, "质的飞跃",
+        "`zhidfyue` in pure Quanpin must rank `质的飞跃` #1, got {:?}",
+        cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 2. Base-lexicon phrase with multiple mid-word single-initial abbreviations:
+    //    `buksyi` (`bu` + `k` + `s` + `yi`) -> `不可思议`
+    let res = DecodeResources::default();
+    let buksyi = engine.decode_ime_candidates("buksyi", 5, 10, &res);
+    assert!(
+        buksyi.iter().take(3).any(|c| c.text == "不可思议"),
+        "`buksyi` in pure Quanpin should recall `不可思议`, got {:?}",
+        buksyi.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
     );
 }

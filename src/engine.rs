@@ -378,23 +378,22 @@ impl ZimeEngine {
                 if auto_annotate && seg.syl_ids.len() >= 2 {
                     let chars: Vec<char> = seg.text.chars().collect();
                     if chars.len() == seg.syl_ids.len() {
-                        let cur_freq = self.primary_trie_word_freq(&seg.text, &seg.syl_ids);
+                        // A reading that already exists in the base standard primary lexicon
+                        // (e.g. `不了 bu le` vs `bu liao`, `回调 hui diao` vs `hui tiao`,
+                        // `重用 chong yong` vs `zhong yong`) is a legitimate polyphone reading,
+                        // not a mispronunciation, and must never be auto-annotated.
+                        let in_base_lexicon =
+                            self.primary_trie_word_freq(&seg.text, &seg.syl_ids).is_some();
                         let pack_approves = active_packs
                             .map(|p| p.approves_standard_reading(&seg.text, &seg.syl_ids))
                             .unwrap_or(false);
-                        if !pack_approves {
-                            let min_std_freq = match cur_freq {
-                                None => 1,
-                                Some(cf) => cf.saturating_mul(5).div_ceil(2),
-                            };
+                        if !in_base_lexicon && !pack_approves {
                             let mut best_std: Option<(u64, Vec<u16>)> = None;
                             for path in self.lexicon.phrase_to_syllable_paths(&seg.text, 12) {
                                 if path.len() == chars.len() && path != seg.syl_ids {
                                     if let Some(freq) = self.primary_trie_word_freq(&seg.text, &path)
                                     {
-                                        if freq >= min_std_freq
-                                            && best_std.as_ref().map(|b| freq > b.0).unwrap_or(true)
-                                        {
+                                        if best_std.as_ref().map(|b| freq > b.0).unwrap_or(true) {
                                             best_std = Some((freq, path));
                                         }
                                     }
@@ -750,7 +749,7 @@ impl ZimeEngine {
         );
 
         let mut out: Vec<Candidate> = Vec::with_capacity(max_total.min(64));
-        let mut seen: HashSet<(String, usize)> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
 
         // For long sentences (n >= 9), avoid flooding keys 2/3/4 with low-probability
         // tail-character variants (e.g. `...隐藏69778`, `...隐藏优试`): keep #1 always, and
@@ -772,7 +771,7 @@ impl ZimeEngine {
             {
                 break;
             }
-            if seen.insert((c.text.clone(), c.consumed_len)) {
+            if seen.insert(c.text.clone()) {
                 out.push(c);
                 emitted_full += 1;
                 if out.len() >= max_total {
@@ -783,7 +782,7 @@ impl ZimeEngine {
 
         let mut prefix_added = 0usize;
         for (_, c) in prefix_words {
-            if seen.insert((c.text.clone(), c.consumed_len)) {
+            if seen.insert(c.text.clone()) {
                 out.push(c);
                 prefix_added += 1;
                 if prefix_added >= 4 || out.len() >= max_total {
@@ -796,7 +795,7 @@ impl ZimeEngine {
             if out.len() >= max_total {
                 break;
             }
-            if seen.insert((c.text.clone(), c.consumed_len)) {
+            if seen.insert(c.text.clone()) {
                 out.push(c);
             }
         }
@@ -999,10 +998,10 @@ impl ZimeEngine {
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let mut seen: HashSet<(String, usize)> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut out = Vec::with_capacity(max_total.min(scored.len()));
         for (_, c) in scored {
-            if seen.insert((c.text.clone(), c.consumed_len)) {
+            if seen.insert(c.text.clone()) {
                 out.push(c);
                 if out.len() >= max_total {
                     break;

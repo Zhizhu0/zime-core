@@ -1197,17 +1197,17 @@ pub struct TrainingSample {
     pub vdyn_ids: Option<Vec<u32>>,
 }
 
-/// Generate a single Phase 3 sample from explicit raw keystrokes (`keys`) by running the real
-/// `ZimeEngine`. Useful for deterministic golden evaluation sets (e.g. hand-crafted typo slips,
-/// cross-candidate composition, and intentional slang/meme preservation benchmarks).
+/// Generate a single Phase 3 sample from explicit `InputToken`s (supporting both physical keystrokes
+/// and continuous 2D spatial `InputToken::TouchPoint` coordinates) by running the real `ZimeEngine`.
 #[allow(clippy::too_many_arguments)]
-pub fn generate_sample_with_keys(
+pub fn generate_sample_with_tokens(
     engine: &ZimeEngine,
     res: &DecodeResources<'_>,
     tokenizer: Option<&ZimeTokenizer>,
     page_text: &str,
     left_context: &str,
     right_context: &str,
+    tokens: &[crate::input::InputToken],
     keys: &str,
     clean_keys: Option<&str>,
     target_text: &str,
@@ -1223,7 +1223,7 @@ pub fn generate_sample_with_keys(
         page_text: page_text.to_string(),
     };
 
-    let decoded = engine.decode_with_context(keys, cfg.top_k, &hint, res);
+    let decoded = engine.decode_tokens_with_context(tokens, cfg.top_k, &hint, res);
     let mut cand_texts: Vec<String> = Vec::with_capacity(decoded.len());
     let mut seen: HashSet<String> = HashSet::new();
     for c in decoded {
@@ -1295,6 +1295,44 @@ pub fn generate_sample_with_keys(
         target_covered_by_vdyn,
         vdyn_ids,
     }
+}
+
+/// Generate a single Phase 3 sample from explicit raw keystrokes (`keys`) by running the real
+/// `ZimeEngine`. Useful for deterministic golden evaluation sets (e.g. hand-crafted typo slips,
+/// cross-candidate composition, and intentional slang/meme preservation benchmarks).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_sample_with_keys(
+    engine: &ZimeEngine,
+    res: &DecodeResources<'_>,
+    tokenizer: Option<&ZimeTokenizer>,
+    page_text: &str,
+    left_context: &str,
+    right_context: &str,
+    keys: &str,
+    clean_keys: Option<&str>,
+    target_text: &str,
+    mode: InputMode,
+    has_noise: bool,
+    noise_events: Vec<NoiseEvent>,
+    cfg: &DatagenConfig,
+) -> TrainingSample {
+    let tokens = crate::input::InputToken::from_text(keys);
+    generate_sample_with_tokens(
+        engine,
+        res,
+        tokenizer,
+        page_text,
+        left_context,
+        right_context,
+        &tokens,
+        keys,
+        clean_keys,
+        target_text,
+        mode,
+        has_noise,
+        noise_events,
+        cfg,
+    )
 }
 
 /// Generate a single Phase 3 training/distillation sample by running the real `ZimeEngine`.

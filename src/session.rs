@@ -113,14 +113,34 @@ impl CompositionSession {
     }
 
     fn tokens_to_raw(tokens: &[InputToken]) -> String {
+        Self::tokens_to_display_keys(tokens, None)
+    }
+
+    fn tokens_to_display_keys(
+        tokens: &[InputToken],
+        layout: Option<&crate::input::KeyboardLayout>,
+    ) -> String {
         tokens
             .iter()
             .map(|t| match t {
                 InputToken::PhysicalKey { key, .. } => key.to_string(),
-                InputToken::TouchPoint { x, y, .. } => format!("@({:.2},{:.2})", x, y),
+                InputToken::TouchPoint { x, y, .. } => {
+                    if let Some(l) = layout {
+                        if let Some((ch, _)) = l.nearest_keys(*x, *y, 10.0, 1).first() {
+                            return ch.to_string();
+                        }
+                    }
+                    format!("@({:.2},{:.2})", x, y)
+                }
                 InputToken::SoftKeys { candidates, .. } => candidates
                     .first()
-                    .map(|(k, _)| format!("~{}", k))
+                    .map(|(k, _)| {
+                        if layout.is_some() {
+                            k.to_string()
+                        } else {
+                            format!("~{}", k)
+                        }
+                    })
                     .unwrap_or_else(|| "?".to_string()),
             })
             .collect()
@@ -145,6 +165,24 @@ impl CompositionSession {
         sep: char,
         manual_sep: Option<char>,
     ) -> String {
+        self.formatted_preedit_for_candidate_with_options(
+            cand_idx, sep, manual_sep, None, None, false,
+        )
+    }
+
+    /// Format the remaining uncommitted input string with optional layout key translation for
+    /// `TouchPoint` tokens (never showing raw `@(x,y)` coordinates in UI), corrected pinyin/keys
+    /// when typo or spatial correction fired, and optional Shuangpin full-pinyin expansion
+    /// (`ni'hc` -> `ni'hao`).
+    pub fn formatted_preedit_for_candidate_with_options(
+        &self,
+        cand_idx: usize,
+        sep: char,
+        manual_sep: Option<char>,
+        layout: Option<&crate::input::KeyboardLayout>,
+        sp_decoder: Option<&crate::pinyin::ShuangpinDecoder>,
+        show_full_pinyin_for_shuangpin: bool,
+    ) -> String {
         let remaining = &self.tokens[self.cursor..];
         if remaining.is_empty() {
             return String::new();
@@ -154,14 +192,50 @@ impl CompositionSession {
             .get(cand_idx)
             .or_else(|| self.candidates.first())
         else {
-            return Self::tokens_to_raw(remaining);
+            return Self::tokens_to_display_keys(remaining, layout);
         };
         if target.segments.is_empty() {
-            return Self::tokens_to_raw(remaining);
+            return Self::tokens_to_display_keys(remaining, layout);
         }
 
         let is_punct_str = |s: &str| {
             !s.is_empty() && s.chars().all(|c| !c.is_ascii_alphanumeric())
+        };
+
+        let sanitize_part = |part: &str| -> String {
+            let Some(l) = layout else {
+                return part.to_string();
+            };
+            if !part.contains("@(") {
+                return part.to_string();
+            }
+            let chars: Vec<char> = part.chars().collect();
+            let n = chars.len();
+            let mut res = String::with_capacity(part.len());
+            let mut idx = 0;
+            while idx < n {
+                if chars[idx] == '@' && idx + 1 < n && chars[idx + 1] == '(' {
+                    if let Some(rel_close) = chars[(idx + 2)..n].iter().position(|&c| c == ')') {
+                        let close = idx + 2 + rel_close;
+                        let inner: String = chars[(idx + 2)..close].iter().collect();
+                        let nums: Vec<f64> = inner
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<f64>().ok())
+                            .collect();
+                        if nums.len() >= 2 {
+                            if let Some((ch, _)) = l.nearest_keys(nums[0], nums[1], 10.0, 1).first()
+                            {
+                                res.push(*ch);
+                                idx = close + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                res.push(chars[idx]);
+                idx += 1;
+            }
+            res
         };
 
         let mut out = String::new();
@@ -169,28 +243,83 @@ impl CompositionSession {
         for seg in &target.segments {
             let curr_is_punct = seg.channel == crate::config::ChannelKind::Symbol
                 && is_punct_str(&seg.raw);
-            let parts: Vec<&str> = if !seg.raw_parts.is_empty() {
-                seg.raw_parts.iter().map(|s| s.as_str()).collect()
+            let raw_parts: Vec<String> = if !seg.raw_parts.is_empty() {
+                seg.raw_parts.iter().map(|s| sanitize_part(s)).collect()
             } else if !seg.raw.is_empty() {
-                vec![seg.raw.as_str()]
+                vec![sanitize_part(&seg.raw)]
             } else {
                 Vec::new()
             };
-            for part in parts {
+
+            let push_part = |out: &mut String, prev_was_punct: &mut bool, part: &str| {
                 if part.is_empty() {
-                    continue;
+                    return;
                 }
-                if !out.is_empty() && !prev_was_punct && !curr_is_punct {
+                if !out.is_empty() && !*prev_was_punct && !curr_is_punct {
                     out.push(sep);
                 }
                 out.push_str(part);
-                prev_was_punct = curr_is_punct;
+                *prev_was_punct = curr_is_punct;
+            };
+
+            if seg.channel == crate::config::ChannelKind::Shuangpin && !seg.syl_ids.is_empty() {
+                let n = raw_parts.len().max(seg.syl_ids.len());
+                for i in 0..n {
+                    let raw_part = raw_parts.get(i).map(|s| s.as_str()).unwrap_or("");
+                    if raw_part.chars().count() == 1 {
+                        // Incomplete single initial key in Shuangpin: display pressed key until 2nd key completes syllable
+                        push_part(&mut out, &mut prev_was_punct, raw_part);
+                    } else if show_full_pinyin_for_shuangpin {
+                        let full = seg
+                            .syl_ids
+                            .get(i)
+                            .and_then(|&sid| crate::pinyin::id_to_syllable(sid))
+                            .unwrap_or(raw_part);
+                        push_part(&mut out, &mut prev_was_punct, full);
+                    } else if layout.is_some() {
+                        // Show corrected Shuangpin keys (e.g. if spatial/typo corrected `bi` -> `ni`)
+                        let sp_keys = seg
+                            .syl_ids
+                            .get(i)
+                            .and_then(|&sid| sp_decoder.and_then(|sp| sp.encode_syllable(sid)))
+                            .map(|(a, b)| format!("{}{}", a, b));
+                        push_part(
+                            &mut out,
+                            &mut prev_was_punct,
+                            sp_keys.as_deref().unwrap_or(raw_part),
+                        );
+                    } else {
+                        push_part(&mut out, &mut prev_was_punct, raw_part);
+                    }
+                }
+            } else if layout.is_some()
+                && seg.channel == crate::config::ChannelKind::Quanpin
+                && !seg.syl_ids.is_empty()
+                && !seg.is_abbr
+            {
+                // Show corrected Quanpin syllables when spatial/typo correction applied
+                for (i, &sid) in seg.syl_ids.iter().enumerate() {
+                    let fallback = raw_parts.get(i).map(|s| s.as_str()).unwrap_or("");
+                    let syl = crate::pinyin::id_to_syllable(sid).unwrap_or(fallback);
+                    push_part(&mut out, &mut prev_was_punct, syl);
+                }
+            } else if layout.is_some()
+                && seg.channel == crate::config::ChannelKind::English
+                && seg.is_typo
+                && !seg.text.is_empty()
+            {
+                // Show corrected English word when typo/spatial correction applied
+                push_part(&mut out, &mut prev_was_punct, &seg.text);
+            } else {
+                for part in &raw_parts {
+                    push_part(&mut out, &mut prev_was_punct, part);
+                }
             }
         }
 
         let consumed = target.consumed_len.min(remaining.len());
         if consumed < remaining.len() {
-            let tail = Self::tokens_to_raw(&remaining[consumed..]);
+            let tail = Self::tokens_to_display_keys(&remaining[consumed..], layout);
             if !tail.is_empty() {
                 let tail_starts_punct = tail
                     .chars()
@@ -213,7 +342,7 @@ impl CompositionSession {
         }
 
         if out.is_empty() {
-            Self::tokens_to_raw(remaining)
+            Self::tokens_to_display_keys(remaining, layout)
         } else {
             out
         }

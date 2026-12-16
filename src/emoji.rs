@@ -264,7 +264,7 @@ impl EmojiMapper {
             return candidates;
         }
         let mut out: Vec<Candidate> = Vec::with_capacity((candidates.len() + 8).min(max_total.max(candidates.len())));
-        let mut seen_emoji: HashSet<(String, usize)> = HashSet::new();
+        let mut seen_emoji: HashSet<String> = HashSet::new();
 
         for cand in candidates {
             let lookup_key = cand.text.clone();
@@ -296,7 +296,7 @@ impl EmojiMapper {
                         if injected >= max_per_word || out.len() >= max_total {
                             break;
                         }
-                        if !seen_emoji.insert((em.clone(), consumed)) {
+                        if !seen_emoji.insert(em.clone()) {
                             continue;
                         }
                         let seg = SegmentDetail {

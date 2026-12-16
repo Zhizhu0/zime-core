@@ -238,6 +238,7 @@ pub(super) fn emit_quanpin_at(
                 2,
                 0,
                 0,
+                0,
                 0.0,
                 &mut syl_path,
                 &mut syl_lens,
@@ -260,6 +261,7 @@ pub(super) fn emit_quanpin_at(
                 i,
                 0,
                 1,
+                0,
                 0,
                 0,
                 0.0,
@@ -313,6 +315,41 @@ pub(super) fn emit_trailing_single_initial(
     );
 }
 
+/// Returns `true` when `ctx.lower_chars[pos]` is a non-trailing consonant initial that does NOT
+/// phonotactically combine with the immediately following token(s) into a standard Quanpin
+/// syllable (consonant + vowel, or `zh`/`ch`/`sh` + vowel).
+///
+/// Shared by `emit_non_trailing_single_initial` and `dfs_quanpin` partial-initial matching so a
+/// complete syllable (e.g. `zhe` in `tangzhe`) is never split into `z` + leftover `he`.
+fn can_split_non_trailing_quanpin_initial(ctx: &LatticeBuildCtx<'_>, pos: usize) -> bool {
+    let n = ctx.lower_chars.len();
+    if pos + 1 >= n || ctx.is_sep[pos] || ctx.resolved[pos].is_key_group() {
+        return false;
+    }
+    let ch = ctx.lower_chars[pos];
+    if !ch.is_ascii_lowercase()
+        || matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'v')
+        || quanpin_initial_syllable_ids(ch).is_empty()
+    {
+        return false;
+    }
+    if !ctx.is_sep[pos + 1] {
+        let next = ctx.lower_chars[pos + 1];
+        if matches!(next, 'a' | 'e' | 'i' | 'o' | 'u' | 'v') {
+            return false;
+        }
+        if matches!(ch, 'z' | 'c' | 's')
+            && next == 'h'
+            && pos + 2 < n
+            && !ctx.is_sep[pos + 2]
+            && matches!(ctx.lower_chars[pos + 2], 'a' | 'e' | 'i' | 'o' | 'u' | 'v')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Emit 1-key Chinese initial candidates at a non-trailing position (`i + 1 < n`) in pure
 /// Quanpin+Jianpin mode (Shuangpin disabled) when `lower_chars[i]` cannot combine phonotactically
 /// with the following key into a Quanpin syllable (e.g. `wzazd` -> `w` + `za` + `zd` = `我咋知道`,
@@ -322,32 +359,8 @@ pub(super) fn emit_non_trailing_single_initial(
     i: usize,
     out: &mut Vec<LatticeEdge>,
 ) {
-    let n = ctx.lower_chars.len();
-    if i + 1 >= n || ctx.is_sep[i] || ctx.resolved[i].is_key_group() {
+    if !can_split_non_trailing_quanpin_initial(ctx, i) {
         return;
-    }
-    let ch = ctx.lower_chars[i];
-    if !ch.is_ascii_lowercase()
-        || matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'v')
-        || quanpin_initial_syllable_ids(ch).is_empty()
-    {
-        return;
-    }
-    // If the next token is not a separator and can combine with `ch` into a standard Quanpin
-    // syllable (consonant + vowel, or `zh`/`ch`/`sh` + vowel), do not split `ch` off as a 1-key initial.
-    if !ctx.is_sep[i + 1] {
-        let next = ctx.lower_chars[i + 1];
-        if matches!(next, 'a' | 'e' | 'i' | 'o' | 'u' | 'v') {
-            return;
-        }
-        if matches!(ch, 'z' | 'c' | 's')
-            && next == 'h'
-            && i + 2 < n
-            && !ctx.is_sep[i + 2]
-            && matches!(ctx.lower_chars[i + 2], 'a' | 'e' | 'i' | 'o' | 'u' | 'v')
-        {
-            return;
-        }
     }
     emit_single_initial_edges(
         i,
@@ -1346,6 +1359,7 @@ fn dfs_dynamic_quanpin(
     min_depth: usize,
     node_idx: u32,
     typos_used: usize,
+    abbr_used: usize,
     typo_score: f64,
     syl_path: &mut Vec<u16>,
     syl_lens: &mut Vec<u8>,
@@ -1355,8 +1369,24 @@ fn dfs_dynamic_quanpin(
     out: &mut Vec<LatticeEdge>,
 ) {
     let node = &trie.nodes[node_idx as usize];
-    if depth >= min_depth && !node.words.is_empty() {
-        for entry in node.words.iter().take(6) {
+    let n = qp_cands.len();
+    let ends_with_split_complete_syllable = abbr_used > 0
+        && pos < n
+        && syl_lens.last() == Some(&1)
+        && pos > start
+        && !can_split_non_trailing_quanpin_initial(ctx, pos - 1);
+    // Only emit words that include at least one full Quanpin syllable (`abbr_used < depth`);
+    // pure all-initial sequences are handled by the dedicated Jianpin channel.
+    // Also never truncate-emit a word ending in a 1-key initial when that key combines
+    // phonotactically with the following leftover letters into a complete syllable (e.g.
+    // `tangz` + leftover `he` in `tangzhe`), while still allowing recursion like `z` + `hu` -> `租户`.
+    if depth >= min_depth
+        && abbr_used < depth
+        && !ends_with_split_complete_syllable
+        && !node.words.is_empty()
+    {
+        let cap = if abbr_used > 0 { 4 } else { 6 };
+        for entry in node.words.iter().take(cap) {
             let lm_key = context_zh_lm_key(&entry.word);
             let tid = ctx.lm.get_id(&lm_key);
             let cids = chinese_char_ids(&lm_key, ctx.char_lm);
@@ -1383,7 +1413,7 @@ fn dfs_dynamic_quanpin(
                 reading_log_prob: 0.0,
                 typo_score,
                 is_typo: typos_used > 0,
-                is_abbr: false,
+                is_abbr: abbr_used > 0,
             });
         }
     }
@@ -1402,57 +1432,6 @@ fn dfs_dynamic_quanpin(
         return;
     }
 
-    // Trailing-initial completion for OOV dynamic Quanpin phrases when Shuangpin is inactive
-    let sp_active =
-        ctx.config.channels.is_enabled(ChannelKind::Shuangpin) && ctx.sp_decoder.is_active();
-    if !sp_active && depth >= 1 && typos_used == 0 && pos + 1 == n {
-        let tok = &ctx.resolved[pos];
-        let soft_cap = if tok.is_soft { 2 } else { 1 };
-        for &(ch, sp) in tok.soft_keys.iter().take(soft_cap) {
-            if !ch.is_ascii_lowercase() || sp < -4.5 {
-                continue;
-            }
-            for &syl_id in quanpin_initial_syllable_ids(ch) {
-                if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
-                    let child = &trie.nodes[child_idx as usize];
-                    if child.words.is_empty() {
-                        continue;
-                    }
-                    syl_path.push(syl_id);
-                    syl_lens.push(1);
-                    for entry in child.words.iter().take(4) {
-                        let lm_key = context_zh_lm_key(&entry.word);
-                        let tid = ctx.lm.get_id(&lm_key);
-                        let cids = chinese_char_ids(&lm_key, ctx.char_lm);
-                        let lex_lp = if is_dict_pack {
-                            pack_zh_lex_log_prob(ctx.lexicon, syl_path, &entry.word)
-                        } else {
-                            0.0
-                        };
-                        out.push(LatticeEdge {
-                            start,
-                            end: n,
-                            text: entry.word.clone(),
-                            lm_token: lm_key,
-                            lm_token_id: tid,
-                            char_lm_ids: cids,
-                            syl_ids: syl_path.clone(),
-                            syl_lens: syl_lens.clone(),
-                            channel: ChannelKind::Quanpin,
-                            lex_log_prob: lex_lp,
-                            reading_log_prob: 0.0,
-                            typo_score: typo_score - 1.2 + sp,
-                            is_typo: false,
-                            is_abbr: true,
-                        });
-                    }
-                    syl_lens.pop();
-                    syl_path.pop();
-                }
-            }
-        }
-    }
-
     let max_typos = ctx.config.typo.max_word_typos;
     for &(syl_id, syl_len, pen, is_hard_typo) in &qp_cands[pos] {
         let next_typos = if is_hard_typo {
@@ -1461,6 +1440,10 @@ fn dfs_dynamic_quanpin(
             typos_used
         };
         if next_typos > max_typos {
+            continue;
+        }
+        // Avoid mixing hard typos with single-initial abbreviation in the same word
+        if is_hard_typo && abbr_used > 0 {
             continue;
         }
         let next_score = typo_score + pen;
@@ -1478,6 +1461,7 @@ fn dfs_dynamic_quanpin(
                 min_depth,
                 child_idx,
                 next_typos,
+                abbr_used,
                 next_score,
                 syl_path,
                 syl_lens,
@@ -1488,6 +1472,93 @@ fn dfs_dynamic_quanpin(
             );
             syl_lens.pop();
             syl_path.pop();
+        }
+    }
+
+    // Pure Quanpin mode (Shuangpin disabled or unconfigured):
+    // Support partial-initial matching (leading, mid-word, and trailing) for dynamic
+    // ContextIndex and DictPackIndex phrases (e.g. `zhidfyue` -> `质的飞跃`), matching
+    // `dfs_quanpin`'s phonotactic and fan-out rules.
+    let sp_active =
+        ctx.config.channels.is_enabled(ChannelKind::Shuangpin) && ctx.sp_decoder.is_active();
+    let max_abbr = if depth > abbr_used { 3 } else { 1 };
+    if !sp_active
+        && !ctx.resolved[start].is_key_group()
+        && depth < 6
+        && typos_used == 0
+        && abbr_used < max_abbr
+        && (depth >= 1 || pos + 1 < n)
+    {
+        let is_trailing = pos + 1 == n;
+        if is_trailing {
+            let tok = &ctx.resolved[pos];
+            let soft_cap = if tok.is_soft { 2 } else { 1 };
+            for &(ch, sp) in tok.soft_keys.iter().take(soft_cap) {
+                if !ch.is_ascii_lowercase() || sp < -4.5 {
+                    continue;
+                }
+                let next_score = typo_score - 1.2 + sp;
+                if next_score < -9.5 {
+                    continue;
+                }
+                for &syl_id in quanpin_initial_syllable_ids(ch) {
+                    if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
+                        syl_path.push(syl_id);
+                        syl_lens.push(1);
+                        dfs_dynamic_quanpin(
+                            ctx,
+                            start,
+                            n,
+                            depth + 1,
+                            min_depth,
+                            child_idx,
+                            0,
+                            abbr_used + 1,
+                            next_score,
+                            syl_path,
+                            syl_lens,
+                            trie,
+                            qp_cands,
+                            is_dict_pack,
+                            out,
+                        );
+                        syl_lens.pop();
+                        syl_path.pop();
+                    }
+                }
+            }
+        } else {
+            let ch = ctx.lower_chars[pos];
+            if ch.is_ascii_lowercase() {
+                let next_score = typo_score - 1.8;
+                if next_score >= -9.5 {
+                    for &syl_id in quanpin_initial_syllable_ids(ch) {
+                        if let Some(child_idx) = trie.child_of(node_idx, syl_id) {
+                            syl_path.push(syl_id);
+                            syl_lens.push(1);
+                            dfs_dynamic_quanpin(
+                                ctx,
+                                start,
+                                pos + 1,
+                                depth + 1,
+                                min_depth,
+                                child_idx,
+                                0,
+                                abbr_used + 1,
+                                next_score,
+                                syl_path,
+                                syl_lens,
+                                trie,
+                                qp_cands,
+                                is_dict_pack,
+                                out,
+                            );
+                            syl_lens.pop();
+                            syl_path.pop();
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1737,7 +1808,18 @@ fn dfs_quanpin(
     } else {
         ctx.config.decoder.max_word_candidates
     };
-    if !(depth == 1 && abbr_used > 0) {
+    let n = qp_cands.len();
+    let ends_with_split_complete_syllable = abbr_used > 0
+        && pos < n
+        && syl_lens.last() == Some(&1)
+        && pos > start
+        && !can_split_non_trailing_quanpin_initial(ctx, pos - 1);
+    // Only emit words that include at least one full Quanpin syllable (`abbr_used < depth`);
+    // all-initial sequences (e.g. `zdfy`) belong to the dedicated Jianpin channel.
+    // Also never truncate-emit a word ending in a 1-key initial when that key combines
+    // phonotactically with the following leftover letters into a complete syllable (e.g.
+    // `tangz` + leftover `he` in `tangzhe`), while still allowing recursion like `z` + `hu` -> `租户`.
+    if abbr_used < depth && !ends_with_split_complete_syllable {
         emit_trie_node_words(
             ctx,
             trie,
@@ -1825,14 +1907,20 @@ fn dfs_quanpin(
 
     // Pure Quanpin mode (Shuangpin disabled or unconfigured):
     // Support partial-initial Quanpin words — leading-initial (`mxian` -> `明显`, `mguo` -> `美国`),
-    // mid-word single-initial (`nandshuo` -> `难道说`), and trailing-initial (`duil` -> `对了`).
+    // mid-word single-initial(s) (`nandshuo` -> `难道说`, `zhidfyue` -> `质的飞跃`),
+    // and trailing-initial (`duil` -> `对了`).
+    // Once at least one full syllable has anchored the trie path (`depth > abbr_used`), the
+    // subtree is narrow enough to allow up to 3 single-initial abbreviations; before any full
+    // syllable is matched (`depth == abbr_used`), allow at most 1 leading initial to avoid
+    // quadratic fan-out at the root.
     let sp_active =
         ctx.config.channels.is_enabled(ChannelKind::Shuangpin) && ctx.sp_decoder.is_active();
+    let max_abbr = if depth > abbr_used { 3 } else { 1 };
     if !sp_active
         && !is_t9
         && depth < 6
         && typos_used == 0
-        && abbr_used == 0
+        && abbr_used < max_abbr
         && (depth >= 1 || pos + 1 < n)
     {
         let ch = ctx.lower_chars[pos];

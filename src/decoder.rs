@@ -964,15 +964,35 @@ pub fn score_prefix_edge(
         + channel_score
         + switch_score;
 
+    let split_logical_tokens = |s: &str| -> Vec<String> {
+        let chars: Vec<char> = s.chars().collect();
+        let n = chars.len();
+        let mut toks = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if chars[i] == '@' && i + 1 < n && chars[i + 1] == '(' {
+                if let Some(rel) = chars[(i + 2)..n].iter().position(|&c| c == ')') {
+                    let end = i + 2 + rel + 1;
+                    toks.push(chars[i..end].iter().collect());
+                    i = end;
+                    continue;
+                }
+            }
+            toks.push(chars[i].to_string());
+            i += 1;
+        }
+        toks
+    };
+
     let raw_parts = if !edge.syl_lens.is_empty() {
-        let chars: Vec<char> = raw_label.chars().collect();
+        let toks = split_logical_tokens(&raw_label);
         let total_len: usize = edge.syl_lens.iter().map(|&l| l as usize).sum();
-        if total_len == chars.len() {
+        if total_len == toks.len() {
             let mut parts = Vec::with_capacity(edge.syl_lens.len());
             let mut off = 0usize;
             for &slen in &edge.syl_lens {
                 let end = off + slen as usize;
-                parts.push(chars[off..end].iter().collect());
+                parts.push(toks[off..end].concat());
                 off = end;
             }
             parts
@@ -980,7 +1000,7 @@ pub fn score_prefix_edge(
             vec![raw_label.clone()]
         }
     } else if edge.channel == ChannelKind::Jianpin {
-        raw_label.chars().map(|c| c.to_string()).collect()
+        split_logical_tokens(&raw_label)
     } else if raw_label.is_empty() {
         Vec::new()
     } else {
