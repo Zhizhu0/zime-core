@@ -509,7 +509,8 @@ impl UserProfile {
             return 0.0;
         }
 
-        let is_single_char = curr.chars().count() == 1;
+        let char_cnt = curr.chars().count();
+        let is_single_char = char_cnt == 1;
         let (eff_uni_weight, eff_bi_weight, eff_tri_weight, eff_max_boost) = if is_single_char {
             if is_subspan {
                 // Single-char sub-spans inside a multi-segment split (`有`+`一`+`中`) execute
@@ -564,11 +565,21 @@ impl UserProfile {
             uni_term = uni_term.min(sub_cap);
         }
 
+        // Cap unconditioned 2-char sub-spans (no user bigram/trigram context) so an accidentally
+        // learned 2-char OOV word (`是刷`) cannot stack full `max_boost` inside a longer phrase
+        // and hijack cohesive dictionary words (`实时刷新`), while full-input matches and 3+ char
+        // custom phrases retain full `max_boost`.
+        let final_cap = if is_subspan && char_cnt == 2 && b <= 0.0 && t <= 0.0 {
+            eff_max_boost.min(2.8)
+        } else {
+            eff_max_boost
+        };
+
         let raw = uni_term
             + phrase_bonus
             + eff_bi_weight * (1.0 + b).ln()
             + eff_tri_weight * (1.0 + t).ln();
-        raw.min(eff_max_boost)
+        raw.min(final_cap)
     }
 
     /// Record a keystroke-conditioned selection (`raw_code` -> `word`, e.g. `yg` -> `应该`),

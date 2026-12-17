@@ -428,6 +428,10 @@ fn oov_domain_lm_comp(
             0.8
         }
         ChannelKind::Jianpin => 3.2,
+        // Avoid double-counting auto-learned 2-char OOV `zh_words` on sub-spans (already boosted
+        // by `UserProfile`) so accidental 2-char OOV commits (`是刷`) cannot hijack cohesive phrases,
+        // while keeping full OOV compensation for full-input matches, 3+ char phrases, and dict packs.
+        _ if !is_full_input && raw_pack_boost <= 0.0 && edge.text.chars().count() <= 2 => 0.0,
         _ => 2.4,
     };
     let ref_boost = if edge.channel == ChannelKind::Jianpin {
@@ -587,6 +591,7 @@ fn channel_switch_score(
     sp_qp_splice_pen: f64,
     is_sp_active: bool,
     curr_jp_sp_collision: bool,
+    curr_is_letter_mapped_sym: bool,
 ) -> f64 {
     match prev {
         Some(pch) if pch != curr => {
@@ -608,6 +613,13 @@ fn channel_switch_score(
                 }
             } else if is_sp_qp_splice {
                 -sp_qp_splice_pen
+            } else if curr_is_letter_mapped_sym && pch == ChannelKind::Quanpin {
+                // Prevent letter-mapped symbols (`n -> ，`, `m -> ？`) from splitting trailing
+                // letters off Quanpin syllables (`faban -> fa+ba+，`, `lin -> li+，`, `dun -> du+，`).
+                -(base_pen + 3.0)
+            } else if curr_is_letter_mapped_sym && pch == ChannelKind::Number {
+                // Prevent `1m -> 1？` when typing alphanumeric units/codes (`1M`).
+                -(base_pen + 3.5)
             } else {
                 -base_pen
             }
@@ -952,6 +964,7 @@ pub fn score_prefix_edge(
         sp_qp_splice_penalty(config),
         is_sp_active,
         false,
+        is_letter_mapped_sym,
     );
 
     let total = lm_score
@@ -1337,6 +1350,7 @@ pub fn decode_lattice_full(
                     sp_qp_pen,
                     lattice.is_sp_active,
                     meta.jp_sp_collision,
+                    meta.is_letter_mapped_sym,
                 );
 
                 let next_score = hyp.score
@@ -1482,6 +1496,11 @@ fn precompute_edge_metas(
             && lattice.primary_chars[edge.start..edge.end]
                 .iter()
                 .all(|c| c.is_ascii_alphabetic());
+        let is_letter_mapped_num = edge.channel == ChannelKind::Number
+            && edge.start < edge.end
+            && lattice.primary_chars[edge.start..edge.end]
+                .iter()
+                .any(|c| c.is_ascii_alphabetic());
 
         let raw_user_phrase_bonus = match dctx.active_user {
             Some(up) if edge.channel != ChannelKind::English => up
@@ -1530,6 +1549,34 @@ fn precompute_edge_metas(
             _ => 0.0,
         };
 
+        // Principled class-conditional emission cost `log P(w | <ENG>/<NUM>/<SYM>)` missing from
+        // class-based 3-gram LM: `<ENG>`/`<NUM>` aggregate the entire class probability mass into
+        // a single LM + char-LM token, so unboosted lowercase English sub-spans (`run`, `bing`,
+        // `dance`) and letter-mapped numbers (`tou->597`, `top->590`) / letter-mapped symbols
+        // (`n->，`) otherwise undercut valid Chinese pinyin syllables.
+        let class_emission_adj = if edge.channel == ChannelKind::English && !is_full_input {
+            let has_explicit_upper = edge.text.chars().any(|c| c.is_ascii_uppercase());
+            let has_external_boost =
+                ctx_direct > 0.0 || raw_pack_direct > 0.0 || has_user_entry || code_pref_direct > 0.0;
+            if edge.is_typo {
+                -6.2
+            } else if !has_explicit_upper && !has_external_boost {
+                -3.2
+            } else {
+                0.0
+            }
+        } else if is_letter_mapped_num && !is_full_input {
+            -4.5
+        } else if is_letter_mapped_sym && n >= 2 {
+            if edge.start == 0 {
+                -6.5
+            } else {
+                -2.2
+            }
+        } else {
+            0.0
+        };
+
         if dctx.use_char_lm {
             let clm = dctx.char_lm.unwrap();
             for &cid in &edge.char_lm_ids {
@@ -1559,7 +1606,8 @@ fn precompute_edge_metas(
                 + channel_score
                 + ctx_direct
                 + pack_direct
-                + code_pref_direct,
+                + code_pref_direct
+                + class_emission_adj,
             has_user_entry,
             user_phrase_bonus,
             is_subspan,
@@ -1751,16 +1799,27 @@ fn score_terminal_nodes(
                     word_eos + char_eos
                 };
                 if !ends_with_punct && node.prev_channel != Some(ChannelKind::Symbol) {
-                    // An isolated single-segment word at the start of a fresh utterance/clause
-                    // (e.g. typing `dju`/`dans`/`yushi` for `但是`/`于是` without continuing yet),
-                    // or a path ending in an incomplete trailing-initial abbreviation (`is_abbr`),
-                    // is NOT guaranteed to be a sentence ending. Floor `<EOS>` at `neutral_eos`
-                    // so non-final words (conjunctions/prepositions like `但是`, `因为`, `于是`)
-                    // are never penalized below neutral for not ending a sentence, while cohesive
-                    // phrases (`找出来`, `放反了`, `你好`, `曲线`) keep their natural `<EOS>` score.
+                    // An IME composition buffer is an open prefix, NOT a guaranteed sentence end:
+                    // 1. At clause start (`starts_new_clause`) or trailing abbreviation (`is_abbr`),
+                    //    floor `<EOS>` at `neutral_eos` so openers (`但是`, `于是`) aren't penalized.
+                    // 2. When typing mid-sentence (`has_left_ctx`), soften negative `<EOS>` penalties
+                    //    below `neutral_eos` so non-final verbs/prepositions (`把`, `收集`, `耗时`,
+                    //    `迁移`, `仪式`) aren't crushed, and moderately attenuate positive `<EOS>`
+                    //    windfalls on non-particle words while preserving sentence-final particle
+                    //    disambiguation (`神经`+`吧` vs `然后`+`把`) and cold-start BOS ranking
+                    //    (`时候`, `先`, `你好`, `输入法`).
                     let defer_eos_penalty = (is_single_segment && starts_new_clause) || last_is_abbr;
                     if defer_eos_penalty && eff_eos < neutral_eos {
                         eff_eos = neutral_eos;
+                    } else if has_left_ctx && eff_eos < neutral_eos {
+                        let neg_scale = if is_single_segment { 0.20 } else { 0.40 };
+                        eff_eos = neutral_eos + neg_scale * (eff_eos - neutral_eos);
+                    } else if has_left_ctx && is_single_segment && eff_eos > neutral_eos {
+                        if last_edge_chars == 1 {
+                            eff_eos = eff_eos.min(neutral_eos + 2.45);
+                        } else {
+                            eff_eos = neutral_eos + 0.35 * (eff_eos - neutral_eos);
+                        }
                     } else if eff_eos < -7.5 {
                         eff_eos = -7.5 + 0.35 * (eff_eos + 7.5);
                     } else if ends_with_single_char_pair
@@ -2305,6 +2364,7 @@ fn reconstruct_segments(
             sp_qp_splice_penalty(config),
             lattice.is_sp_active,
             jp_sp_collision,
+            is_letter_mapped_sym,
         );
 
         let raw_parts = extract_edge_raw_parts(edge, lattice);

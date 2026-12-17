@@ -723,3 +723,73 @@ fn test_quanpin_multi_partial_initial_zhidfyue() {
         buksyi.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_trigram_open_prefix_eos_and_class_emission_guards() {
+    let engine = load_readonly_engine();
+    let res = DecodeResources::default();
+
+    // 1. Open-prefix `<EOS>` attenuation: mid-sentence single-word inputs (`然后`+`ba`, `先积攒并`+`shouji`)
+    //    must not be flipped by sentence-final `<EOS>` swings (`吧`, `手机`).
+    let ba_hint = ContextHint {
+        left_context: "先用n-gram跑一遍，然后".to_string(),
+        ..Default::default()
+    };
+    let ba_cands = engine.decode_with_context("ba", 5, &ba_hint, &res);
+    assert_eq!(
+        ba_cands[0].text, "把",
+        "`然后` + `ba` should rank `把` #1 over sentence-final `吧`, got {:?}",
+        ba_cands.iter().map(|c| (&c.text, c.score, c.eos_lm_score)).collect::<Vec<_>>()
+    );
+
+    let sj_hint = ContextHint {
+        left_context: "先积攒并".to_string(),
+        ..Default::default()
+    };
+    let sj_cands = engine.decode_with_context("shouji", 5, &sj_hint, &res);
+    assert_eq!(
+        sj_cands[0].text, "收集",
+        "`先积攒并` + `shouji` should rank `收集` #1 over `手机`, got {:?}",
+        sj_cands.iter().map(|c| (&c.text, c.score, c.eos_lm_score)).collect::<Vec<_>>()
+    );
+
+    // 2. Class-conditional emission cost & letter-mapped symbol anti-arbitrage:
+    //    unboosted lowercase English (`bing`) and letter-mapped `,` (`n`) must not hijack
+    //    valid Chinese Quanpin words (`hebingdaima`, `nanli`, `dabaofaban`).
+    let hb_cands = engine.decode("hebingdaima", 5, &res);
+    assert_eq!(
+        hb_cands[0].text, "合并代码",
+        "`hebingdaima` must rank `合并代码` #1 over English splice `和bing代码`, got {:?}",
+        hb_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    let nl_cands = engine.decode("nanli", 5, &res);
+    assert!(
+        !nl_cands[0].text.starts_with('，'),
+        "`nanli` must not be hijacked by letter-mapped symbol `，安利`, got {:?}",
+        nl_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    let df_cands = engine.decode("dabaofaban", 5, &res);
+    assert!(
+        !df_cands[0].text.ends_with('，'),
+        "`dabaofaban` must not be hijacked by trailing letter-mapped symbol `打包发吧，`, got {:?}",
+        df_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 3. Unconditioned 2-char OOV user sub-span cap: accidental OOV `是刷` must not hijack `实时刷新`.
+    let now_ts = 1_797_469_100u64;
+    let mut profile = UserProfile::default();
+    profile.add_or_boost_zh_word("是刷", "shi shua", 10.0, now_ts);
+    profile.reinforce_unigram("是刷", 10.0, now_ts);
+    let view = UserLexiconView::build(profile, engine.lexicon());
+    let res_user = DecodeResources {
+        user: Some(&view),
+        now_ts,
+        ..Default::default()
+    };
+    let sssx = engine.decode("uiuiuxxb", 5, &res_user);
+    assert_ne!(
+        sssx[0].text, "是是刷新",
+        "accidental 2-char OOV `是刷` must not hijack `uiuiuxxb`, got {:?}",
+        sssx.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+}
