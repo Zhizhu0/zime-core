@@ -22,6 +22,8 @@ pub fn fuzzy_syllable_variants(syl_id: u16) -> Vec<u16> {
         ("s", "sh"),
         ("n", "l"),
         ("l", "n"),
+        ("r", "l"),
+        ("l", "r"),
         ("f", "h"),
         ("h", "f"),
     ];
@@ -432,6 +434,25 @@ pub fn token_quanpin_candidates_at(
                     if let Some(id) = syllable_to_id(&s) {
                         upsert_best_syl(&mut out, id, len, base_spatial + missing_penalty, true);
                     }
+                }
+            }
+        }
+    }
+
+    // 5b. Standard Quanpin `v` -> `u` convention after `j/q/x/y` (e.g. `jv` -> `ju`, `xve` -> `xue`)
+    if slice_len >= 2
+        && matches!(resolved[pos].primary_char, 'j' | 'q' | 'x' | 'y')
+        && resolved[pos + 1].primary_char == 'v'
+    {
+        let mut s = String::with_capacity(4);
+        let mut base_spatial = 0.0;
+        for len in 1..=slice_len.min(4) {
+            let r = &resolved[pos + len - 1];
+            base_spatial += r.best_log_prob();
+            s.push(if len == 2 { 'u' } else { r.primary_char });
+            if len >= 2 {
+                if let Some(id) = syllable_to_id(&s) {
+                    upsert_best_syl(&mut out, id, len, base_spatial - 1.5, false);
                 }
             }
         }

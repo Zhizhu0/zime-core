@@ -1096,6 +1096,57 @@ impl Lexicon {
         [mmap_f, base_f].into_iter().flatten().max()
     }
 
+    /// Look up whether `word` exists in the base primary trie at exact `syl_ids`, returning its frequency.
+    pub fn primary_trie_word_freq(&self, word: &str, syl_ids: &[u16]) -> Option<u64> {
+        if syl_ids.is_empty() {
+            return None;
+        }
+        let primary = self.primary_trie();
+        let mut node_idx = 0u32;
+        for &sid in syl_ids {
+            node_idx = primary.child_of(node_idx, sid)?;
+        }
+        let cnt = primary.word_count(node_idx);
+        for i in 0..cnt {
+            let w = primary.word_at(node_idx, i);
+            if w.word == word {
+                return Some(w.freq);
+            }
+        }
+        None
+    }
+
+    /// If `word` (2+ chars, `chars.len() == syl_ids.len()`) is a known multi-character word in the
+    /// base primary lexicon whose standard reading(s) do NOT include `syl_ids`, return the
+    /// highest-frequency standard syllable path. Returns `None` when `syl_ids` is a valid standard
+    /// reading or when `word` is not in the base primary lexicon.
+    pub fn standard_reading_mismatch(&self, word: &str, syl_ids: &[u16]) -> Option<Vec<u16>> {
+        if syl_ids.len() < 2 {
+            return None;
+        }
+        if self.zh_word_freq(word).is_none() {
+            return None;
+        }
+        if self.primary_trie_word_freq(word, syl_ids).is_some() {
+            return None;
+        }
+        let char_count = word.chars().count();
+        if char_count != syl_ids.len() {
+            return None;
+        }
+        let mut best_std: Option<(u64, Vec<u16>)> = None;
+        for path in self.phrase_to_syllable_paths(word, 12) {
+            if path.len() == char_count && path != syl_ids {
+                if let Some(freq) = self.primary_trie_word_freq(word, &path) {
+                    if best_std.as_ref().map(|b| freq > b.0).unwrap_or(true) {
+                        best_std = Some((freq, path));
+                    }
+                }
+            }
+        }
+        best_std.map(|(_, path)| path)
+    }
+
     #[inline]
     pub fn zh_word_count(&self) -> usize {
         self.static_mmap

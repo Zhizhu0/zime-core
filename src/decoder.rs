@@ -809,10 +809,176 @@ struct DecodeCtx<'a> {
     lm: &'a TrigramLM,
     char_lm: Option<&'a TrigramLM>,
     use_char_lm: bool,
+    lexicon: Option<&'a Lexicon>,
     active_user: Option<&'a UserProfile>,
     active_ctx: Option<&'a ContextIndex>,
     active_packs: Option<&'a DictPackIndex>,
     now_ts: u64,
+}
+
+/// Penalty applied when consecutive non-typo Shuangpin/Quanpin segments combine into a known
+/// base-lexicon multi-char word using a non-standard reading (e.g. `联(lian)+系(ji)` for `联系`
+/// `[lian xi]`, or `列(lie)+车(ju)` for `列车` `[lie che]`). Prevents cross-reading N-gram leakage
+/// from hijacking exact-reading dictionary words (`联机`, `列举`) while keeping mispronounced forms
+/// accessible (with reading annotations) at a lower rank when no exact word fits better.
+const CROSS_SEG_MISPRONUNCIATION_PENALTY: f64 = -4.2;
+
+#[inline]
+fn is_reading_check_eligible(channel: ChannelKind, is_typo: bool, is_abbr: bool, text: &str, syl_len: usize) -> bool {
+    matches!(channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
+        && !is_typo
+        && !is_abbr
+        && syl_len > 0
+        && text.chars().count() == syl_len
+}
+
+/// Zero-allocation-fast-path cross-segment mispronunciation check with a per-decode cache so
+/// repeated beam histories sharing the same surface/syllable suffix only hit `Lexicon` once.
+fn check_cross_seg_mismatch_penalty(
+    prior_parts: &[(&str, &[u16])],
+    edge_text: &str,
+    edge_syls: &[u16],
+    dctx: &DecodeCtx<'_>,
+    cache: &mut FxHashMap<u64, bool>,
+) -> f64 {
+    let Some(lex) = dctx.lexicon else {
+        return 0.0;
+    };
+    if prior_parts.is_empty() {
+        return 0.0;
+    }
+    let mut text_buf = [0u8; 32];
+    let mut syl_buf = [0u16; 6];
+    let mut total_chars = edge_syls.len();
+    for back in 0..prior_parts.len() {
+        total_chars += prior_parts[back].1.len();
+        if total_chars > 4 {
+            break;
+        }
+        if total_chars < 2 {
+            continue;
+        }
+        let mut tlen = 0usize;
+        let mut slen = 0usize;
+        let mut overflow = false;
+        for &(ptxt, psyls) in prior_parts[..=back].iter().rev() {
+            let pb = ptxt.as_bytes();
+            if tlen + pb.len() > text_buf.len() || slen + psyls.len() > syl_buf.len() {
+                overflow = true;
+                break;
+            }
+            text_buf[tlen..tlen + pb.len()].copy_from_slice(pb);
+            tlen += pb.len();
+            syl_buf[slen..slen + psyls.len()].copy_from_slice(psyls);
+            slen += psyls.len();
+        }
+        let eb = edge_text.as_bytes();
+        if overflow || tlen + eb.len() > text_buf.len() || slen + edge_syls.len() > syl_buf.len() {
+            break;
+        }
+        text_buf[tlen..tlen + eb.len()].copy_from_slice(eb);
+        tlen += eb.len();
+        syl_buf[slen..slen + edge_syls.len()].copy_from_slice(edge_syls);
+        slen += edge_syls.len();
+
+        // Fast FNV-1a 64-bit hash over (text_bytes, 0xFF, syl_ids)
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in &text_buf[..tlen] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+        for &sid in &syl_buf[..slen] {
+            h ^= sid as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+
+        if let Some(&is_mismatch) = cache.get(&h) {
+            if is_mismatch {
+                return CROSS_SEG_MISPRONUNCIATION_PENALTY;
+            }
+            continue;
+        }
+
+        let combined_text = match std::str::from_utf8(&text_buf[..tlen]) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let combined_syls = &syl_buf[..slen];
+        let pack_approves = dctx
+            .active_packs
+            .map(|p| p.approves_standard_reading(combined_text, combined_syls))
+            .unwrap_or(false);
+        let is_mismatch = !pack_approves
+            && lex
+                .standard_reading_mismatch(combined_text, combined_syls)
+                .is_some();
+        cache.insert(h, is_mismatch);
+        if is_mismatch {
+            return CROSS_SEG_MISPRONUNCIATION_PENALTY;
+        }
+    }
+    0.0
+}
+
+fn beam_cross_seg_mispronunciation_penalty(
+    parent_idx: u32,
+    edge: &LatticeEdge,
+    arena: &[BeamNode],
+    lattice: &Lattice,
+    dctx: &DecodeCtx<'_>,
+    cache: &mut FxHashMap<u64, bool>,
+) -> f64 {
+    if dctx.lexicon.is_none()
+        || !is_reading_check_eligible(
+            edge.channel,
+            edge.is_typo,
+            edge.is_abbr,
+            &edge.text,
+            edge.syl_ids.len(),
+        )
+    {
+        return 0.0;
+    }
+    let mut prior_buf: [(&str, &[u16]); 3] = [("", &[]); 3];
+    let mut prior_len = 0usize;
+    let mut total_chars = edge.syl_ids.len();
+    let mut cur_idx = parent_idx;
+    while cur_idx != ROOT_PARENT && prior_len < 3 {
+        let node = arena[cur_idx as usize];
+        if node.parent == ROOT_PARENT {
+            break;
+        }
+        let pedge = &lattice.edges_from[node.edge_pos as usize][node.edge_idx as usize];
+        if pedge.is_separator() {
+            cur_idx = node.parent;
+            continue;
+        }
+        if !is_reading_check_eligible(
+            pedge.channel,
+            pedge.is_typo,
+            pedge.is_abbr,
+            &pedge.text,
+            pedge.syl_ids.len(),
+        ) {
+            break;
+        }
+        total_chars += pedge.syl_ids.len();
+        if total_chars > 4 {
+            break;
+        }
+        prior_buf[prior_len] = (pedge.text.as_str(), pedge.syl_ids.as_slice());
+        prior_len += 1;
+        cur_idx = node.parent;
+    }
+    check_cross_seg_mismatch_penalty(
+        &prior_buf[..prior_len],
+        &edge.text,
+        &edge.syl_ids,
+        dctx,
+        cache,
+    )
 }
 
 /// Score a single `LatticeEdge` starting from a given `DecoderHistory` (used for prefix & single-char ranking).
@@ -1111,6 +1277,37 @@ pub fn decode_lattice_full(
     now_ts: u64,
     top_k: usize,
 ) -> Vec<Candidate> {
+    decode_lattice_full_with_lexicon(
+        lattice,
+        config,
+        lm,
+        char_lm,
+        None,
+        user_profile,
+        history,
+        right_targets,
+        context_index,
+        dict_packs,
+        now_ts,
+        top_k,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decode_lattice_full_with_lexicon(
+    lattice: &Lattice,
+    config: &EngineConfig,
+    lm: &TrigramLM,
+    char_lm: Option<&TrigramLM>,
+    lexicon: Option<&Lexicon>,
+    user_profile: Option<&UserProfile>,
+    history: &DecoderHistory,
+    right_targets: Option<&RightContextTargets>,
+    context_index: Option<&ContextIndex>,
+    dict_packs: Option<&DictPackIndex>,
+    now_ts: u64,
+    top_k: usize,
+) -> Vec<Candidate> {
     let n = lattice.len;
     if n == 0 || top_k == 0 {
         return Vec::new();
@@ -1121,6 +1318,7 @@ pub fn decode_lattice_full(
         lm,
         char_lm,
         use_char_lm: char_lm.is_some() && config.decoder.char_lm_weight > 0.0,
+        lexicon,
         active_user: if config.user_model.enabled {
             user_profile.filter(|u| !u.is_empty())
         } else {
@@ -1185,6 +1383,7 @@ pub fn decode_lattice_full(
     let mut pruned_indices: Vec<u32> = Vec::with_capacity(beam_size);
     let mut edge_metas: Vec<EdgeMeta> = Vec::new();
     let mut char_uni_cache: FxHashMap<u32, f64> = FxHashMap::default();
+    let mut mismatch_cache: FxHashMap<u64, bool> = FxHashMap::default();
     let full_code_best_cp = if dctx.active_ctx.is_some() {
         dctx.active_user
             .filter(|u| !u.code_prefs.is_empty())
@@ -1353,6 +1552,15 @@ pub fn decode_lattice_full(
                     meta.is_letter_mapped_sym,
                 );
 
+                let cross_reading_pen = beam_cross_seg_mispronunciation_penalty(
+                    parent_idx,
+                    edge,
+                    &arena,
+                    lattice,
+                    &dctx,
+                    &mut mismatch_cache,
+                );
+
                 let next_score = hyp.score
                     + lm_score
                     + char_lm_score
@@ -1360,7 +1568,8 @@ pub fn decode_lattice_full(
                     + ctx_bi_score
                     + page_3g_score
                     + meta.static_score
-                    + switch_score;
+                    + switch_score
+                    + cross_reading_pen;
 
                 let (next_prev2_char, next_last_char) = if meta.last_char == '\0' {
                     (hyp.prev2_char, hyp.last_char)
@@ -2353,7 +2562,52 @@ fn reconstruct_segments(
             lattice.is_sp_active,
         );
 
-        let lex_score = config.decoder.lex_weight * edge.lex_log_prob + edge.reading_log_prob;
+        let cross_reading_pen = if dctx.lexicon.is_some()
+            && is_reading_check_eligible(
+                edge.channel,
+                edge.is_typo,
+                edge.is_abbr,
+                &edge.text,
+                edge.syl_ids.len(),
+            )
+        {
+            let mut prior_buf: [(&str, &[u16]); 3] = [("", &[]); 3];
+            let mut prior_len = 0usize;
+            let mut total_chars = edge.syl_ids.len();
+            for prev_seg in segments.iter().rev() {
+                if prior_len >= 3
+                    || !is_reading_check_eligible(
+                        prev_seg.channel,
+                        prev_seg.is_typo,
+                        prev_seg.is_abbr,
+                        &prev_seg.text,
+                        prev_seg.syl_ids.len(),
+                    )
+                {
+                    break;
+                }
+                total_chars += prev_seg.syl_ids.len();
+                if total_chars > 4 {
+                    break;
+                }
+                prior_buf[prior_len] = (prev_seg.text.as_str(), prev_seg.syl_ids.as_slice());
+                prior_len += 1;
+            }
+            let mut tmp_cache: FxHashMap<u64, bool> = FxHashMap::default();
+            check_cross_seg_mismatch_penalty(
+                &prior_buf[..prior_len],
+                &edge.text,
+                &edge.syl_ids,
+                dctx,
+                &mut tmp_cache,
+            )
+        } else {
+            0.0
+        };
+
+        let lex_score = config.decoder.lex_weight * edge.lex_log_prob
+            + edge.reading_log_prob
+            + cross_reading_pen;
         let eff_span = lattice.effective_span_len(edge.start, edge.end);
         let channel_score =
             edge_channel_score_with_len(edge, eff_span, config, lattice.is_sp_active);

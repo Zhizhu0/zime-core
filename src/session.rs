@@ -183,6 +183,32 @@ impl CompositionSession {
         sp_decoder: Option<&crate::pinyin::ShuangpinDecoder>,
         show_full_pinyin_for_shuangpin: bool,
     ) -> String {
+        self.formatted_preedit_for_candidate_with_correction(
+            cand_idx,
+            sep,
+            manual_sep,
+            layout,
+            sp_decoder,
+            show_full_pinyin_for_shuangpin,
+            true,
+        )
+    }
+
+    /// Format the remaining uncommitted input string with full control over layout key translation,
+    /// Shuangpin full-pinyin expansion (`ni'hc` -> `ni'hao`), and whether actual typo/spatial
+    /// corrections rewrite the displayed preedit. Prefix completions (e.g. `w` -> `wo` in Quanpin)
+    /// and non-typo fuzzy pinyin matches are NEVER rewritten as corrections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn formatted_preedit_for_candidate_with_correction(
+        &self,
+        cand_idx: usize,
+        sep: char,
+        manual_sep: Option<char>,
+        layout: Option<&crate::input::KeyboardLayout>,
+        sp_decoder: Option<&crate::pinyin::ShuangpinDecoder>,
+        show_full_pinyin_for_shuangpin: bool,
+        show_corrected_preedit: bool,
+    ) -> String {
         let remaining = &self.tokens[self.cursor..];
         if remaining.is_empty() {
             return String::new();
@@ -200,6 +226,12 @@ impl CompositionSession {
 
         let is_punct_str = |s: &str| {
             !s.is_empty() && s.chars().all(|c| !c.is_ascii_alphanumeric())
+        };
+        let is_ascii_prefix_completion = |raw_part: &str, syl: &str| -> bool {
+            !raw_part.is_empty()
+                && raw_part.len() < syl.len()
+                && raw_part.bytes().all(|b| b.is_ascii_lowercase())
+                && syl.starts_with(raw_part)
         };
 
         let sanitize_part = |part: &str| -> String {
@@ -243,13 +275,14 @@ impl CompositionSession {
         for seg in &target.segments {
             let curr_is_punct = seg.channel == crate::config::ChannelKind::Symbol
                 && is_punct_str(&seg.raw);
-            let raw_parts: Vec<String> = if !seg.raw_parts.is_empty() {
-                seg.raw_parts.iter().map(|s| sanitize_part(s)).collect()
+            let orig_parts: Vec<&str> = if !seg.raw_parts.is_empty() {
+                seg.raw_parts.iter().map(|s| s.as_str()).collect()
             } else if !seg.raw.is_empty() {
-                vec![sanitize_part(&seg.raw)]
+                vec![seg.raw.as_str()]
             } else {
                 Vec::new()
             };
+            let raw_parts: Vec<String> = orig_parts.iter().map(|s| sanitize_part(s)).collect();
 
             let push_part = |out: &mut String, prev_was_punct: &mut bool, part: &str| {
                 if part.is_empty() {
@@ -265,7 +298,9 @@ impl CompositionSession {
             if seg.channel == crate::config::ChannelKind::Shuangpin && !seg.syl_ids.is_empty() {
                 let n = raw_parts.len().max(seg.syl_ids.len());
                 for i in 0..n {
+                    let orig_part = orig_parts.get(i).copied().unwrap_or("");
                     let raw_part = raw_parts.get(i).map(|s| s.as_str()).unwrap_or("");
+                    let part_had_touch = orig_part.contains("@(");
                     if raw_part.chars().count() == 1 {
                         // Incomplete single initial key in Shuangpin: display pressed key until 2nd key completes syllable
                         push_part(&mut out, &mut prev_was_punct, raw_part);
@@ -276,8 +311,11 @@ impl CompositionSession {
                             .and_then(|&sid| crate::pinyin::id_to_syllable(sid))
                             .unwrap_or(raw_part);
                         push_part(&mut out, &mut prev_was_punct, full);
-                    } else if layout.is_some() {
-                        // Show corrected Shuangpin keys (e.g. if spatial/typo corrected `bi` -> `ni`)
+                    } else if layout.is_some()
+                        && show_corrected_preedit
+                        && (seg.is_typo || part_had_touch)
+                    {
+                        // Show corrected Shuangpin keys only for real typo/spatial corrections
                         let sp_keys = seg
                             .syl_ids
                             .get(i)
@@ -293,17 +331,29 @@ impl CompositionSession {
                     }
                 }
             } else if layout.is_some()
+                && show_corrected_preedit
                 && seg.channel == crate::config::ChannelKind::Quanpin
                 && !seg.syl_ids.is_empty()
                 && !seg.is_abbr
             {
-                // Show corrected Quanpin syllables when spatial/typo correction applied
+                // Show corrected Quanpin syllables ONLY for actual typo/spatial corrections,
+                // never rewriting prefix completions (`w` -> `wo`) or non-typo fuzzy preferences.
                 for (i, &sid) in seg.syl_ids.iter().enumerate() {
+                    let orig_part = orig_parts.get(i).copied().unwrap_or("");
                     let fallback = raw_parts.get(i).map(|s| s.as_str()).unwrap_or("");
-                    let syl = crate::pinyin::id_to_syllable(sid).unwrap_or(fallback);
-                    push_part(&mut out, &mut prev_was_punct, syl);
+                    let part_had_touch = orig_part.contains("@(");
+                    if seg.is_typo || part_had_touch {
+                        if let Some(syl) = crate::pinyin::id_to_syllable(sid) {
+                            if !is_ascii_prefix_completion(fallback, syl) {
+                                push_part(&mut out, &mut prev_was_punct, syl);
+                                continue;
+                            }
+                        }
+                    }
+                    push_part(&mut out, &mut prev_was_punct, fallback);
                 }
             } else if layout.is_some()
+                && show_corrected_preedit
                 && seg.channel == crate::config::ChannelKind::English
                 && seg.is_typo
                 && !seg.text.is_empty()

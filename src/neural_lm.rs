@@ -2196,7 +2196,7 @@ impl ZimeNeuralLM {
             return Vec::new();
         }
         let v_max = self.cfg.vocab_size - 1;
-        let eff_beam = beam_width.min(3).max(2);
+        let eff_beam = beam_width.clamp(1, 16);
 
         // 1. Backward Viterbi upper-bound over reachable edges (O(V + E), <0.05 ms)
         let mut bwd = vec![f32::NEG_INFINITY; n + 1];

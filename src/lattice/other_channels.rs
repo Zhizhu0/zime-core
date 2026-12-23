@@ -879,10 +879,22 @@ fn emit_english_typo_edges(
 
     best_en.sort_by(|a, b| (b.2 + b.1).total_cmp(&(a.2 + a.1)));
     for (word, lp, pen) in best_en.into_iter().take(3) {
+        let lower_key = word.to_ascii_lowercase();
+        let canonical = ctx
+            .active_ctx
+            .and_then(|c| c.en_boost.get(&lower_key))
+            .and_then(|vs| vs.iter().find(|(s, _)| s.bytes().any(|b| b.is_ascii_uppercase())))
+            .or_else(|| {
+                ctx.active_packs
+                    .and_then(|p| p.en_words.get(&lower_key))
+                    .and_then(|vs| vs.iter().find(|(s, _)| s.bytes().any(|b| b.is_ascii_uppercase())))
+            })
+            .map(|(s, _)| s.as_str())
+            .unwrap_or(word);
         out.push(LatticeEdge {
             start,
             end: start + len,
-            text: word.to_string(),
+            text: canonical.to_string(),
             lm_token: CLASS_ENG.to_string(),
             lm_token_id: ctx.lm.class_eng_id(),
             char_lm_ids: cids.to_vec(),

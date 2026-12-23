@@ -1,7 +1,8 @@
 use crate::config::{ChannelKind, EngineConfig};
 use crate::context::{ContextIndex, RightContextTargets};
 use crate::decoder::{
-    decode_lattice_full, score_prefix_edge, Candidate, CandidateKind, DecoderHistory,
+    decode_lattice_full_with_lexicon, score_prefix_edge, Candidate, CandidateKind, DecoderHistory,
+    SegmentDetail,
 };
 use crate::dict_pack::DictPackIndex;
 use crate::emoji::EmojiMapper;
@@ -322,28 +323,9 @@ impl ZimeEngine {
         (left, right, Some(merged))
     }
 
-    /// Look up whether `word` exists in the base primary trie at `syl_ids`, returning its frequency.
-    fn primary_trie_word_freq(&self, word: &str, syl_ids: &[u16]) -> Option<u64> {
-        if syl_ids.is_empty() {
-            return None;
-        }
-        let primary = self.lexicon.primary_trie();
-        let mut node_idx = 0u32;
-        for &sid in syl_ids {
-            node_idx = primary.child_of(node_idx, sid)?;
-        }
-        let cnt = primary.word_count(node_idx);
-        for i in 0..cnt {
-            let w = primary.word_at(node_idx, i);
-            if w.word == word {
-                return Some(w.freq);
-            }
-        }
-        None
-    }
-
     /// Populate `display_text` on segments and candidates for custom dict-pack annotations
-    /// or mispronunciation hints (`一模（mu）一样`). `Candidate.text` is NEVER modified.
+    /// or mispronunciation hints (`一模（mu）一样`, `联系（xi）`, `列车（che）`).
+    /// `Candidate.text` is NEVER modified.
     fn annotate_candidates_display(
         &self,
         cands: &mut [Candidate],
@@ -360,7 +342,11 @@ impl ZimeEngine {
 
         for cand in cands.iter_mut() {
             let mut any_custom = false;
-            for seg in cand.segments.iter_mut() {
+            let seg_len = cand.segments.len();
+            let mut custom_set = vec![false; seg_len];
+
+            // 1. Explicit dict-pack custom display text (highest priority, per segment)
+            for (si, seg) in cand.segments.iter_mut().enumerate() {
                 if !matches!(seg.channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
                     || seg.is_typo
                 {
@@ -371,57 +357,94 @@ impl ZimeEngine {
                 {
                     if disp != seg.text {
                         seg.display_text = Some(disp.to_string());
+                        custom_set[si] = true;
                         any_custom = true;
-                        continue;
-                    }
-                }
-                if auto_annotate && seg.syl_ids.len() >= 2 {
-                    let chars: Vec<char> = seg.text.chars().collect();
-                    if chars.len() == seg.syl_ids.len() {
-                        // A reading that already exists in the base standard primary lexicon
-                        // (e.g. `不了 bu le` vs `bu liao`, `回调 hui diao` vs `hui tiao`,
-                        // `重用 chong yong` vs `zhong yong`) is a legitimate polyphone reading,
-                        // not a mispronunciation, and must never be auto-annotated.
-                        let in_base_lexicon =
-                            self.primary_trie_word_freq(&seg.text, &seg.syl_ids).is_some();
-                        let pack_approves = active_packs
-                            .map(|p| p.approves_standard_reading(&seg.text, &seg.syl_ids))
-                            .unwrap_or(false);
-                        if !in_base_lexicon && !pack_approves {
-                            let mut best_std: Option<(u64, Vec<u16>)> = None;
-                            for path in self.lexicon.phrase_to_syllable_paths(&seg.text, 12) {
-                                if path.len() == chars.len() && path != seg.syl_ids {
-                                    if let Some(freq) = self.primary_trie_word_freq(&seg.text, &path)
-                                    {
-                                        if best_std.as_ref().map(|b| freq > b.0).unwrap_or(true) {
-                                            best_std = Some((freq, path));
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some((_, std_path)) = best_std {
-                                let mut rendered = String::with_capacity(seg.text.len() + 12);
-                                let mut diff = false;
-                                for (idx, &ch) in chars.iter().enumerate() {
-                                    rendered.push(ch);
-                                    if std_path[idx] != seg.syl_ids[idx] {
-                                        if let Some(syl_str) = id_to_syllable(std_path[idx]) {
-                                            rendered.push('（');
-                                            rendered.push_str(syl_str);
-                                            rendered.push('）');
-                                            diff = true;
-                                        }
-                                    }
-                                }
-                                if diff {
-                                    seg.display_text = Some(rendered);
-                                    any_custom = true;
-                                }
-                            }
-                        }
                     }
                 }
             }
+
+            // 2. Auto mispronunciation annotation across both single multi-char segments AND
+            //    consecutive non-typo Shuangpin/Quanpin segments forming a known base-lexicon word
+            //    (e.g. `联(lian)+系(ji)` -> `联系（xi）`, `列(lie)+车(ju)` -> `列车（che）`).
+            if auto_annotate {
+                let is_auto_eligible = |si: usize, segs: &[SegmentDetail]| -> bool {
+                    let s = &segs[si];
+                    !custom_set[si]
+                        && matches!(s.channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
+                        && !s.is_typo
+                        && !s.syl_ids.is_empty()
+                        && s.text.chars().count() == s.syl_ids.len()
+                };
+
+                let mut si = 0usize;
+                while si < seg_len {
+                    if !is_auto_eligible(si, &cand.segments) {
+                        si += 1;
+                        continue;
+                    }
+                    // Try longest eligible span starting at `si` (up to 4 segments / 6 chars)
+                    let mut matched_end: Option<(usize, Vec<u16>)> = None;
+                    let max_end = (si + 4).min(seg_len);
+                    let mut combined_text = String::with_capacity(24);
+                    let mut combined_syls = Vec::with_capacity(6);
+                    let mut spans: Vec<(usize, String, Vec<u16>)> = Vec::with_capacity(4);
+                    for sj in si..max_end {
+                        if !is_auto_eligible(sj, &cand.segments) {
+                            break;
+                        }
+                        combined_text.push_str(&cand.segments[sj].text);
+                        combined_syls.extend_from_slice(&cand.segments[sj].syl_ids);
+                        if combined_syls.len() > 6 {
+                            break;
+                        }
+                        if combined_syls.len() >= 2 {
+                            spans.push((sj + 1, combined_text.clone(), combined_syls.clone()));
+                        }
+                    }
+                    for (end_idx, text, syls) in spans.into_iter().rev() {
+                        let pack_approves = active_packs
+                            .map(|p| p.approves_standard_reading(&text, &syls))
+                            .unwrap_or(false);
+                        if pack_approves {
+                            continue;
+                        }
+                        if let Some(std_path) =
+                            self.lexicon.standard_reading_mismatch(&text, &syls)
+                        {
+                            matched_end = Some((end_idx, std_path));
+                            break;
+                        }
+                    }
+                    if let Some((end_idx, std_path)) = matched_end {
+                        let mut offset = 0usize;
+                        for seg in &mut cand.segments[si..end_idx] {
+                            let mut rendered = String::with_capacity(seg.text.len() + 8);
+                            let mut diff = false;
+                            for (ci, ch) in seg.text.chars().enumerate() {
+                                rendered.push(ch);
+                                let pos = offset + ci;
+                                if std_path[pos] != seg.syl_ids[ci] {
+                                    if let Some(syl_str) = id_to_syllable(std_path[pos]) {
+                                        rendered.push('（');
+                                        rendered.push_str(syl_str);
+                                        rendered.push('）');
+                                        diff = true;
+                                    }
+                                }
+                            }
+                            if diff {
+                                seg.display_text = Some(rendered);
+                                any_custom = true;
+                            }
+                            offset += seg.syl_ids.len();
+                        }
+                        si = end_idx;
+                    } else {
+                        si += 1;
+                    }
+                }
+            }
+
             if any_custom {
                 let mut combined = String::with_capacity(cand.text.len() + 12);
                 for seg in &cand.segments {
@@ -498,11 +521,12 @@ impl ZimeEngine {
             active_user,
             res.now_ts,
         );
-        let mut cands = decode_lattice_full(
+        let mut cands = decode_lattice_full_with_lexicon(
             &lattice,
             &self.config,
             &self.lm,
             self.char_lm.as_deref(),
+            Some(&self.lexicon),
             active_profile,
             history,
             right_targets.as_ref(),
@@ -622,11 +646,12 @@ impl ZimeEngine {
         );
 
         let effective_full = full_limit.max(1);
-        let coarse_full_cands = decode_lattice_full(
+        let coarse_full_cands = decode_lattice_full_with_lexicon(
             &lattice,
             &self.config,
             &self.lm,
             self.char_lm.as_deref(),
+            Some(&self.lexicon),
             active_profile,
             history,
             right_targets.as_ref(),
@@ -870,11 +895,12 @@ impl ZimeEngine {
             active_user,
             now_ts,
         );
-        let top1 = decode_lattice_full(
+        let top1 = decode_lattice_full_with_lexicon(
             &lattice,
             &self.config,
             &self.lm,
             self.char_lm.as_deref(),
+            Some(&self.lexicon),
             active_profile,
             history,
             None,
