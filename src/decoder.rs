@@ -862,9 +862,9 @@ fn edge_channel_score_with_len(
     };
     // In pure Quanpin+Jianpin mode (Shuangpin disabled), compensate exact Jianpin edges for
     // paying multi-character char-LM costs so natural Quanpin+Jianpin (`nisj -> 你神经`) beats
-    // hard Quanpin typo guesses (`你死`/`泥塑`) while staying below exact full Quanpin.
+    // hard Quanpin typo guesses (`你死`/`泥塑`) while staying clearly below exact full Quanpin.
     if !is_sp_active && !edge.is_typo && edge.channel == ChannelKind::Jianpin {
-        base + 1.2 * span_len.min(4.0)
+        base + 0.9 * span_len.min(4.0)
     } else {
         base
     }
@@ -2124,7 +2124,17 @@ fn score_terminal_nodes(
                     //    windfalls on non-particle words while preserving sentence-final particle
                     //    disambiguation (`神经`+`吧` vs `然后`+`把`) and cold-start BOS ranking
                     //    (`时候`, `先`, `你好`, `输入法`).
-                    let defer_eos_penalty = (is_single_segment && starts_new_clause) || last_is_abbr;
+                    let ends_with_abbr_complete_qp = last_is_abbr
+                        && dctx.config.channels.is_enabled(ChannelKind::Quanpin)
+                        && last_edge.and_then(|e| e.syl_lens.last().copied()) == Some(1)
+                        && lattice
+                            .primary_chars
+                            .last()
+                            .copied()
+                            .map(crate::pinyin::is_complete_single_letter_syllable)
+                            .unwrap_or(false);
+                    let defer_eos_penalty = (is_single_segment && starts_new_clause)
+                        || (last_is_abbr && !ends_with_abbr_complete_qp);
                     if defer_eos_penalty && eff_eos < neutral_eos {
                         eff_eos = neutral_eos;
                     } else if has_left_ctx && eff_eos < neutral_eos {

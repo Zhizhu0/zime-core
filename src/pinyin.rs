@@ -141,6 +141,20 @@ pub fn syllable_to_id(s: &str) -> Option<u16> {
     table().to_id.get(norm).copied()
 }
 
+/// Returns `true` when `ch` alone forms a complete single-letter Mandarin syllable (e.g. `a`, `e`, `o`).
+#[inline]
+pub fn is_complete_single_letter_syllable(ch: char) -> bool {
+    let b = ch.to_ascii_lowercase() as u8;
+    if !b.is_ascii_lowercase() {
+        return false;
+    }
+    let buf = [b];
+    std::str::from_utf8(&buf)
+        .ok()
+        .and_then(syllable_to_id)
+        .is_some()
+}
+
 pub fn id_to_syllable(id: u16) -> Option<&'static str> {
     table().from_id.get(id as usize).copied()
 }

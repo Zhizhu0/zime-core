@@ -1155,3 +1155,122 @@ fn test_hotword_single_char_no_hijack_no_double_count_and_flat_tf() {
     let b50 = ctx_many.zh_boost.get("系统").copied().unwrap_or(0.0);
     assert!(b1 > 0.0 && b50 <= b1 * 1.25 + 1e-6, "b1={b1}, b50={b50}");
 }
+
+#[test]
+fn test_single_initial_abbr_semantics_and_pure_quanpin_respects_jianpin_switch() {
+    let base = load_readonly_engine();
+    let ctx_an = ContextIndex::build(
+        "平安 早安 晚安 安全 安静 安装",
+        &[],
+        base.lexicon(),
+        &ContextConfig::default(),
+    );
+    let hint_an = ContextHint {
+        left_context: "平".to_string(),
+        ..Default::default()
+    };
+    let res_ctx = DecodeResources {
+        context: Some(&ctx_an),
+        ..Default::default()
+    };
+    let res_empty = DecodeResources::default();
+
+    for (sp, jp, label) in [
+        (true, true, "mixed"),
+        (false, true, "qp+jp"),
+        (false, false, "pure-qp"),
+    ] {
+        let mut cfg = base.config().clone();
+        cfg.channels.shuangpin.enabled = sp;
+        cfg.channels.quanpin.enabled = true;
+        cfg.channels.jianpin.enabled = jp;
+        let engine = base.with_config(cfg);
+
+        // 1. Standalone `a`: exact syllable `啊` must stay #1 even with strong `安` context.
+        //    Any non-exact expansion (`安`/`按`/...) must be flagged `is_abbr = true` and never
+        //    promoted onto `ChannelKind::Shuangpin`.
+        let a_cands = engine.decode_with_context("a", 8, &hint_an, &res_ctx);
+        assert_eq!(
+            a_cands[0].text, "啊",
+            "[{label}] `a` with `安` context must rank exact `啊` #1, got {:?}",
+            a_cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+        );
+        if jp {
+            if let Some(an_cand) = a_cands.iter().find(|c| c.text == "安") {
+                assert!(
+                    an_cand.segments[0].is_abbr,
+                    "[{label}] `a -> 安` must be marked `is_abbr = true`: {:?}",
+                    an_cand
+                );
+                assert_ne!(
+                    an_cand.segments[0].channel,
+                    ChannelKind::Shuangpin,
+                    "[{label}] `a -> 安` must not be emitted on Shuangpin channel: {:?}",
+                    an_cand
+                );
+            }
+        } else {
+            assert!(
+                !a_cands.iter().any(|c| c.text == "安"),
+                "[{label}] disabling jianpin must stop expanding `a` into `安`: {:?}",
+                a_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // 2. Complete vowel tail `bua`: exact `不啊` must beat abbreviated `不安` at Rank #1;
+        //    when jianpin is disabled, `不安` must not be emitted at all.
+        let bua_cands = engine.decode("bua", 8, &res_empty);
+        if !sp {
+            assert!(
+                bua_cands[0].text != "不安",
+                "[{label}] `bua` must not rank abbreviated `不安` #1, got {:?}",
+                bua_cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+            );
+            if !jp {
+                assert!(
+                    !bua_cands.iter().any(|c| c.text == "不安"),
+                    "[{label}] pure quanpin with jianpin off must not emit `不安` for `bua`: {:?}",
+                    bua_cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // 3. Trailing/leading partial-initial abbreviations strictly follow `jianpin.enabled`
+        //    in Quanpin mode (`sp=false`).
+        if !sp {
+            let mxian = engine.decode_ime_candidates("mxian", 5, 10, &res_empty);
+            let duil = engine.decode_ime_candidates("duil", 5, 10, &res_empty);
+            let tangz = engine.decode_ime_candidates("tangz", 5, 10, &res_empty);
+            if jp {
+                assert!(
+                    mxian.iter().take(5).any(|c| c.text == "明显"),
+                    "[{label}] `mxian` should recall `明显`: {:?}",
+                    mxian.iter().map(|c| &c.text).collect::<Vec<_>>()
+                );
+                assert!(
+                    duil.iter().take(5).any(|c| c.text == "对了"),
+                    "[{label}] `duil` should recall `对了`: {:?}",
+                    duil.iter().map(|c| &c.text).collect::<Vec<_>>()
+                );
+                assert!(
+                    tangz.iter().take(5).any(|c| c.text == "躺着"),
+                    "[{label}] `tangz` should recall `躺着`: {:?}",
+                    tangz.iter().map(|c| &c.text).collect::<Vec<_>>()
+                );
+            } else {
+                assert!(
+                    !mxian.iter().any(|c| c.text == "明显"),
+                    "[{label}] pure quanpin with jianpin off must not emit `明显` for `mxian`"
+                );
+                assert!(
+                    !duil.iter().any(|c| c.text == "对了"),
+                    "[{label}] pure quanpin with jianpin off must not emit `对了` for `duil`"
+                );
+                assert!(
+                    !tangz.iter().any(|c| c.text == "躺着"),
+                    "[{label}] pure quanpin with jianpin off must not emit `躺着` for `tangz`"
+                );
+            }
+        }
+    }
+}

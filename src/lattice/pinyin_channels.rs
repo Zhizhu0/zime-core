@@ -8,7 +8,8 @@ use crate::input::{InputToken, KeyboardLayout, ResolvedToken};
 use crate::lexicon::{Lexicon, SyllableTrie, TrieView, WordRef};
 use crate::lm::{TrigramLM, CLASS_NUM};
 use crate::pinyin::{
-    match_quanpin_ids_at, quanpin_initial_syllable_ids, ShuangpinDecoder,
+    id_to_syllable, is_complete_single_letter_syllable, match_quanpin_ids_at,
+    quanpin_initial_syllable_ids, ShuangpinDecoder,
 };
 use crate::typo::{token_quanpin_candidates_at, token_shuangpin_candidates};
 use std::collections::HashMap;
@@ -287,13 +288,20 @@ pub(super) fn emit_trailing_single_initial(
     i: usize,
     out: &mut Vec<LatticeEdge>,
 ) {
-    let allow_initial = ctx.config.channels.is_enabled(ChannelKind::Shuangpin)
-        || ctx.config.channels.is_enabled(ChannelKind::Quanpin)
-        || ctx.config.channels.is_enabled(ChannelKind::Jianpin);
+    let n = ctx.resolved.len();
+    let jp_enabled = ctx.config.channels.is_enabled(ChannelKind::Jianpin);
+    // Inside a multi-key buffer (`n > 1`), a trailing 1-key initial is strictly a Jianpin
+    // abbreviation and must respect the `jianpin` channel switch.
+    let allow_initial = if n == 1 {
+        ctx.config.channels.is_enabled(ChannelKind::Shuangpin)
+            || ctx.config.channels.is_enabled(ChannelKind::Quanpin)
+            || jp_enabled
+    } else {
+        jp_enabled
+    };
     if !allow_initial {
         return;
     }
-    let n = ctx.resolved.len();
     let (limit, penalty, is_standalone) = if n == 1 {
         (20, 0.0, true)
     } else {
@@ -604,32 +612,46 @@ fn emit_single_initial_edges(
     is_standalone: bool,
     out: &mut Vec<LatticeEdge>,
 ) {
+    let qp_enabled = config.channels.is_enabled(ChannelKind::Quanpin);
+    let jp_enabled = config.channels.is_enabled(ChannelKind::Jianpin);
     let use_shuangpin_map =
         config.channels.is_enabled(ChannelKind::Shuangpin) && sp_decoder.is_active();
-    // Standalone 1-letter input uses the active Pinyin channel priority so Chinese characters
-    // (`w->我`, `u->是`, `d->的`) naturally rank above collapsed `<NUM>` class tokens (`2`/`7`),
-    // while trailing odd-key predictions inside multi-key inputs stay under Jianpin with penalty.
-    let channel = if is_standalone {
+    // Standalone 1-letter input uses the active Pinyin channel priority for consonant initials
+    // (`w->我`, `u->是`, `d->的`) so they naturally rank above collapsed `<NUM>` class tokens.
+    // Expansions of already-complete 1-key Quanpin syllables (`a -> an/ai/ang/ao`, `e -> ei/en`,
+    // `o -> ou`) are never promoted onto the higher-weight Shuangpin channel.
+    let base_channel = if is_standalone {
         if use_shuangpin_map {
             ChannelKind::Shuangpin
-        } else if config.channels.is_enabled(ChannelKind::Quanpin) {
+        } else if qp_enabled {
             ChannelKind::Quanpin
         } else {
             ChannelKind::Jianpin
         }
-    } else if config.channels.is_enabled(ChannelKind::Jianpin) {
+    } else if jp_enabled {
         ChannelKind::Jianpin
     } else if use_shuangpin_map {
         ChannelKind::Shuangpin
     } else {
         ChannelKind::Quanpin
     };
+    let qp_expand_channel = if jp_enabled {
+        ChannelKind::Jianpin
+    } else {
+        ChannelKind::Quanpin
+    };
 
-    // Map word -> (best_freq, best_syl_id, best_spatial_score)
-    let mut best_chars: HashMap<&str, (u64, u16, f64)> = HashMap::new();
+    // Map word -> (best_freq, best_syl_id, best_spatial_score, is_complete_qp_expansion)
+    let mut best_chars: HashMap<&str, (u64, u16, f64, bool)> = HashMap::new();
 
     for (ch, sp) in tok.soft_primary_keys().take(2) {
         if !ch.is_ascii_lowercase() || sp < -4.5 {
+            continue;
+        }
+        let ch_is_complete_qp = qp_enabled && is_complete_single_letter_syllable(ch);
+        if ch_is_complete_qp && !jp_enabled {
+            // Exact 1-key Quanpin syllable (`a`/`e`/`o`) is already emitted by the Quanpin
+            // channel; do not expand it into `an`/`ai`/`ang`/`ao` when `jianpin` is disabled.
             continue;
         }
         let syl_ids: &[u16] = if use_shuangpin_map {
@@ -639,6 +661,14 @@ fn emit_single_initial_edges(
         };
         let tries = [Some(lexicon.primary_trie()), user.and_then(|u| u.overlay_trie())];
         for &syl_id in syl_ids {
+            // Skip exact 1-letter Quanpin syllable when Quanpin already emits it with `is_abbr = false`.
+            if ch_is_complete_qp
+                && id_to_syllable(syl_id)
+                    .map(|s| s.len() == 1 && s.as_bytes()[0] == ch as u8)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             for trie in tries.into_iter().flatten() {
                 if let Some(child_idx) = trie.child_of(0, syl_id) {
                     let take_n = trie.word_count(child_idx).min(10);
@@ -652,10 +682,10 @@ fn emit_single_initial_edges(
                             .entry(word)
                             .and_modify(|e| {
                                 if sp > e.2 || (sp == e.2 && entry.freq > e.0) {
-                                    *e = (entry.freq, syl_id, sp);
+                                    *e = (entry.freq, syl_id, sp, ch_is_complete_qp);
                                 }
                             })
-                            .or_insert((entry.freq, syl_id, sp));
+                            .or_insert((entry.freq, syl_id, sp, ch_is_complete_qp));
                     }
                 }
             }
@@ -666,19 +696,24 @@ fn emit_single_initial_edges(
         return;
     }
 
-    let mut ranked: Vec<(&str, u64, u16, f64)> = best_chars
+    let mut ranked: Vec<(&str, u64, u16, f64, bool)> = best_chars
         .into_iter()
-        .map(|(w, (f, sid, sp))| (w, f, sid, sp))
+        .map(|(w, (f, sid, sp, is_qp_exp))| (w, f, sid, sp, is_qp_exp))
         .collect();
     ranked.sort_unstable_by(|a, b| b.3.total_cmp(&a.3).then_with(|| b.1.cmp(&a.1)));
     ranked.truncate(limit);
 
     let max_f = ranked.first().map(|x| x.1 as f64).unwrap_or(1.0).max(1.0);
-    for (word, freq, syl_id, sp) in ranked {
+    for (word, freq, syl_id, sp, is_qp_exp) in ranked {
         let tid = lm.get_id(word);
         let cids = chinese_char_ids(word, char_lm);
         let lex_lp = ((freq as f64) / max_f).ln();
         let rlp = single_char_reading_log_prob(word, freq, lexicon);
+        let (channel, extra_pen) = if is_qp_exp {
+            (qp_expand_channel, if is_standalone { -2.2 } else { 0.0 })
+        } else {
+            (base_channel, 0.0)
+        };
         out.push(LatticeEdge {
             start: pos,
             end: pos + 1,
@@ -691,9 +726,9 @@ fn emit_single_initial_edges(
             channel,
             lex_log_prob: lex_lp,
             reading_log_prob: rlp,
-            typo_score: base_penalty + sp,
+            typo_score: base_penalty + extra_pen + sp,
             is_typo: false,
-            is_abbr: false,
+            is_abbr: true,
         });
     }
 }
@@ -1481,8 +1516,10 @@ fn dfs_dynamic_quanpin(
     // `dfs_quanpin`'s phonotactic and fan-out rules.
     let sp_active =
         ctx.config.channels.is_enabled(ChannelKind::Shuangpin) && ctx.sp_decoder.is_active();
+    let jp_enabled = ctx.config.channels.is_enabled(ChannelKind::Jianpin);
     let max_abbr = if depth > abbr_used { 3 } else { 1 };
     if !sp_active
+        && jp_enabled
         && !ctx.resolved[start].is_key_group()
         && depth < 6
         && typos_used == 0
@@ -1497,7 +1534,12 @@ fn dfs_dynamic_quanpin(
                 if !ch.is_ascii_lowercase() || sp < -4.5 {
                     continue;
                 }
-                let next_score = typo_score - 1.2 + sp;
+                let trail_pen = if is_complete_single_letter_syllable(ch) {
+                    -3.0
+                } else {
+                    -1.2
+                };
+                let next_score = typo_score + trail_pen + sp;
                 if next_score < -9.5 {
                     continue;
                 }
@@ -1915,8 +1957,10 @@ fn dfs_quanpin(
     // quadratic fan-out at the root.
     let sp_active =
         ctx.config.channels.is_enabled(ChannelKind::Shuangpin) && ctx.sp_decoder.is_active();
+    let jp_enabled = ctx.config.channels.is_enabled(ChannelKind::Jianpin);
     let max_abbr = if depth > abbr_used { 3 } else { 1 };
     if !sp_active
+        && jp_enabled
         && !is_t9
         && depth < 6
         && typos_used == 0
@@ -1929,7 +1973,11 @@ fn dfs_quanpin(
             let pen = if depth == 0 {
                 -1.8
             } else if is_trailing {
-                -1.2
+                if is_complete_single_letter_syllable(ch) {
+                    -3.0
+                } else {
+                    -1.2
+                }
             } else {
                 -1.8
             };
