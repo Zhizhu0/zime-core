@@ -319,8 +319,9 @@ impl UserProfile {
 
     /// Apply negative feedback when the user explicitly rejects `rejected_word` (which ranked #1
     /// for `raw_code`) and selects a different candidate instead. Prevents an accidental commit of
-    /// an OOV/auto-learned phrase (e.g. `收写`, `22题交`) from permanently hijacking common words.
-    /// Returns `true` if `zh_words` was structurally modified and the lexicon overlay should rebuild.
+    /// an OOV/auto-learned Chinese phrase (e.g. `收写`, `22题交`) or English token (e.g. `asb`) from
+    /// permanently hijacking common words.
+    /// Returns `true` if `zh_words` or `en_words` was structurally modified and the lexicon overlay should rebuild.
     pub fn demote_rejected_top1(
         &mut self,
         raw_code: &str,
@@ -334,6 +335,8 @@ impl UserProfile {
         let hl = self.half_life_secs();
         let mut vocab_changed = false;
         let mut was_zh_word = false;
+        let mut was_en_word = false;
+        let rejected_lower = rejected_word.to_ascii_lowercase();
 
         self.zh_words.retain_mut(|w| {
             if w.word == rejected_word {
@@ -351,32 +354,67 @@ impl UserProfile {
             true
         });
 
-        if was_zh_word {
-            if let Some(u) = self.unigrams.get_mut(rejected_word) {
-                let cur = u.value_at(now_ts, hl);
-                u.weight = cur * 0.5;
-                u.commits = u.commits.saturating_sub(1);
-                u.last_ts = now_ts;
-                if u.weight < 0.5 && u.commits == 0 {
-                    self.unigrams.remove(rejected_word);
+        if rejected_word.is_ascii() {
+            self.en_words.retain_mut(|w| {
+                if w.word.eq_ignore_ascii_case(&rejected_lower) {
+                    was_en_word = true;
+                    let cur = w.count.value_at(now_ts, vhl);
+                    w.count.weight = cur * 0.4;
+                    w.count.commits = w.count.commits.saturating_sub(1);
+                    w.count.last_ts = now_ts;
+                    if w.count.weight < 0.75 && w.count.commits == 0 {
+                        vocab_changed = true;
+                        return false;
+                    }
+                    vocab_changed = true;
+                }
+                true
+            });
+        }
+
+        let decay_unigram = |map: &mut HashMap<String, DecayedCount>, key: &str, force_if_zero: bool| {
+            let mut remove = false;
+            if let Some(u) = map.get_mut(key) {
+                if !force_if_zero || u.commits == 0 {
+                    let cur = u.value_at(now_ts, hl);
+                    u.weight = cur * 0.5;
+                    u.commits = u.commits.saturating_sub(1);
+                    u.last_ts = now_ts;
+                    if u.weight < 0.5 && u.commits == 0 {
+                        remove = true;
+                    }
                 }
             }
+            if remove {
+                map.remove(key);
+            }
+        };
+        decay_unigram(&mut self.unigrams, rejected_word, !was_zh_word);
+        if was_en_word || rejected_lower != rejected_word || !was_zh_word {
+            decay_unigram(&mut self.unigrams, &rejected_lower, !was_en_word);
         }
 
         if raw_code.len() >= 2 {
-            let key = format!("{}\t{}", raw_code.trim().to_ascii_lowercase(), rejected_word);
-            let mut remove_key = false;
-            if let Some(c) = self.code_prefs.get_mut(&key) {
-                let cur = c.value_at(now_ts, hl);
-                c.weight = cur * 0.4;
-                c.commits = c.commits.saturating_sub(1);
-                c.last_ts = now_ts;
-                if c.weight < 0.3 && c.commits == 0 {
-                    remove_key = true;
+            let norm_code = raw_code.trim().to_ascii_lowercase();
+            let decay_cp = |map: &mut HashMap<String, DecayedCount>, word: &str| {
+                let key = format!("{}\t{}", norm_code, word);
+                let mut remove_key = false;
+                if let Some(c) = map.get_mut(&key) {
+                    let cur = c.value_at(now_ts, hl);
+                    c.weight = cur * 0.4;
+                    c.commits = c.commits.saturating_sub(1);
+                    c.last_ts = now_ts;
+                    if c.weight < 0.3 && c.commits == 0 {
+                        remove_key = true;
+                    }
                 }
-            }
-            if remove_key {
-                self.code_prefs.remove(&key);
+                if remove_key {
+                    map.remove(&key);
+                }
+            };
+            decay_cp(&mut self.code_prefs, rejected_word);
+            if rejected_lower != rejected_word {
+                decay_cp(&mut self.code_prefs, &rejected_lower);
             }
         }
 
@@ -563,6 +601,10 @@ impl UserProfile {
             // and full standalone single-character boosts.
             let sub_cap = if is_single_char { 0.15 } else { 1.10 };
             uni_term = uni_term.min(sub_cap);
+        } else if is_single_char {
+            // Prevent runaway Matthew effect where ubiquitous single chars (`吧`/`有`/`在`/`是`)
+            // overpower grammatical counterparts (`把`/`又`/`再`/`时`) purely via raw unigram volume.
+            uni_term = uni_term.min(0.95);
         }
 
         // Cap unconditioned 2-char sub-spans (no user bigram/trigram context) so an accidentally
@@ -603,8 +645,14 @@ impl UserProfile {
         }
         self.code_prefs
             .entry(key)
-            .and_modify(|c| c.reinforce(delta, now_ts, hl))
-            .or_insert_with(|| DecayedCount::new(delta, now_ts));
+            .and_modify(|c| {
+                c.reinforce(delta, now_ts, hl);
+                // Cap runaway weights so switching user preference converges in a few commits.
+                if c.weight > 24.0 {
+                    c.weight = 24.0;
+                }
+            })
+            .or_insert_with(|| DecayedCount::new(delta.min(24.0), now_ts));
     }
 
     /// Time-decayed raw weight for `(raw_code, word)` (0.0 if absent).
@@ -656,14 +704,26 @@ impl UserProfile {
         (weight * (1.0 + v).ln()).min(max_boost)
     }
 
-    /// Prune entries whose decayed weight dropped below `min_weight`
+    /// Prune entries whose decayed weight dropped below `min_weight` (plus zero-commit residues).
     pub fn prune_stale(&mut self, now_ts: u64, min_weight: f64) {
         let hl = self.half_life_secs();
-        self.unigrams.retain(|_, c| c.value_at(now_ts, hl) >= min_weight);
-        self.bigrams.retain(|_, c| c.value_at(now_ts, hl) >= min_weight);
-        self.trigrams.retain(|_, c| c.value_at(now_ts, hl) >= min_weight);
+        let vhl = self.vocab_half_life_secs();
+        let dead_vocab_floor = min_weight.max(0.5);
+        let dead_ng_floor = min_weight.max(0.25);
+        self.unigrams
+            .retain(|_, c| c.value_at(now_ts, hl) >= min_weight && (c.commits > 0 || c.value_at(now_ts, hl) >= dead_ng_floor));
+        self.bigrams
+            .retain(|_, c| c.value_at(now_ts, hl) >= min_weight && (c.commits > 0 || c.value_at(now_ts, hl) >= dead_ng_floor));
+        self.trigrams
+            .retain(|_, c| c.value_at(now_ts, hl) >= min_weight && (c.commits > 0 || c.value_at(now_ts, hl) >= dead_ng_floor));
         self.code_prefs
-            .retain(|_, c| c.value_at(now_ts, hl) >= min_weight);
+            .retain(|_, c| c.value_at(now_ts, hl) >= min_weight && (c.commits > 0 || c.value_at(now_ts, hl) >= dead_ng_floor));
+        self.zh_words
+            .retain(|w| w.count.commits > 0 || w.count.value_at(now_ts, vhl) >= dead_vocab_floor);
+        self.en_words
+            .retain(|w| w.count.commits > 0 || w.count.value_at(now_ts, vhl) >= dead_vocab_floor);
+        self.custom_phrases
+            .retain(|p| p.count.commits > 0 || p.count.value_at(now_ts, vhl) >= dead_vocab_floor);
     }
 
     /// Return frequent ASCII / alphanumeric / code-compound completions matching `prefix_lower`,
@@ -956,6 +1016,7 @@ impl UserLexiconView {
                 word: ew.word.clone(),
                 freq,
                 log_prob: 0.0,
+                is_explicit: true,
             });
             if freq > entry.freq {
                 entry.freq = freq;
@@ -1109,6 +1170,7 @@ impl UserLexiconView {
                         word: entry.word.as_str(),
                         freq: entry.freq,
                         log_prob: entry.log_prob,
+                        is_explicit: entry.is_explicit,
                     });
                 }
             }

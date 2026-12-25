@@ -504,10 +504,110 @@ fn typo_external_boost_scale(edge: &LatticeEdge) -> f64 {
     }
 }
 
+/// Fast O(1) check whether a 2-key ASCII string forms a valid syllable pair in the active
+/// Shuangpin config (used by `score_prefix_edge` where no precomputed `Lattice` is passed).
+#[inline]
+fn is_sp_pair_in_config(config: &EngineConfig, raw_slice: &str) -> bool {
+    if raw_slice.len() != 2 {
+        return false;
+    }
+    let bytes = raw_slice.as_bytes();
+    let c0 = (bytes[0] as char).to_ascii_lowercase();
+    let c1 = (bytes[1] as char).to_ascii_lowercase();
+    if !c0.is_ascii_lowercase() || !c1.is_ascii_lowercase() {
+        return false;
+    }
+    let sp = config.active_shuangpin();
+    let lower = [c0 as u8, c1 as u8];
+    let lower_str = std::str::from_utf8(&lower).unwrap_or("");
+    sp.zero_initial.contains_key(lower_str)
+        || (sp.initials.contains_key(&c0) && sp.finals.contains_key(&c1))
+}
+
+/// Principled class-conditional emission adjustment `log P(w | <ENG>/<NUM>/<SYM>)` missing from
+/// class-based 3-gram LMs: `<ENG>` / `<NUM>` aggregate the entire class probability mass into a
+/// single LM + char-LM token, so unboosted lowercase English words (`asb`/`mega`/`veto`/`culm`)
+/// and letter-mapped numbers (`ytyr->6564`, `qihc->18号`) otherwise undercut valid Chinese words.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn edge_class_emission_adj(
+    edge: &LatticeEdge,
+    n: usize,
+    is_full_input: bool,
+    is_letter_mapped_num: bool,
+    is_letter_mapped_sym: bool,
+    ctx_direct: f64,
+    raw_pack_direct: f64,
+    has_user_entry: bool,
+    code_pref_direct: f64,
+    ctx_user_override_scale: f64,
+) -> f64 {
+    if edge.channel == ChannelKind::English {
+        let has_explicit_upper = edge.text.chars().any(|c| c.is_ascii_uppercase());
+        if edge.is_typo {
+            // Full-input English typos (e.g. `rsut -> rust`) already pay `edge.typo_score`;
+            // only add the strong class-emission penalty on sub-spans to prevent mid-sentence
+            // English typo splices from hijacking Chinese.
+            if is_full_input {
+                0.0
+            } else {
+                -6.2
+            }
+        } else if !is_full_input {
+            let has_external_boost =
+                ctx_direct > 0.0 || raw_pack_direct > 0.0 || has_user_entry || code_pref_direct > 0.0;
+            if !has_explicit_upper && !has_external_boost {
+                -3.2
+            } else {
+                0.0
+            }
+        } else if !has_explicit_upper && ctx_direct <= 0.0 && raw_pack_direct <= 0.0 {
+            // Even on full-input English, lowercase words without explicit casing or context/pack
+            // backing must pay an emission cost so `<ENG>` cannot override Chinese words/Jianpin
+            // solely via single-token class probability. Strong competing Chinese `code_prefs`
+            // (indicated by `ctx_user_override_scale < 1.0`) smoothly deepen this offset.
+            let base_cost = if code_pref_direct > 0.0 { -1.6 } else { -3.2 };
+            let override_extra = if ctx_user_override_scale < 0.99 {
+                -4.8 * (1.0 - ctx_user_override_scale)
+            } else {
+                0.0
+            };
+            base_cost + override_extra
+        } else {
+            0.0
+        }
+    } else if is_letter_mapped_num {
+        if !is_full_input {
+            -5.6
+        } else if ctx_direct <= 0.0 && raw_pack_direct <= 0.0 {
+            // Mild penalty on full-input letter-mapped numbers so pure digits (`qwer -> 1234`,
+            // `wpwy -> 2026`) still beat typo guesses (`味儿`) while exact Chinese words win via
+            // the post-beam invariant below.
+            -1.2
+        } else {
+            0.0
+        }
+    } else if is_letter_mapped_sym && n >= 2 {
+        if edge.start == 0 {
+            -6.5
+        } else {
+            -2.2
+        }
+    } else {
+        0.0
+    }
+}
+
 /// Keystroke-conditioned selection preference boost (`raw_code` -> `word`, e.g. `yg` -> `应该`),
 /// with full strength on exact whole-input matches and strong attenuation on 2-key Jianpin / short-EN
 /// sub-spans when Shuangpin is active so a 2-key preference (`qt`->`其他`) cannot hijack a 4-key
 /// Shuangpin word (`qtui`->`确实`).
+///
+/// For single-character full-input Chinese selections, smoothly interpolates the ceiling from
+/// rare characters (`lm_uni_count <= 2_000`, cap `9.5`, keeping `si` -> `嘶` intact) down to
+/// ubiquitous high-frequency characters (`lm_uni_count >= 50_000`, like `吧`/`有`/`在`/`是`/`还`),
+/// preventing raw keystroke volume from creating a runaway Matthew effect over 3-gram context.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn edge_code_pref_score(
     up: &UserProfile,
@@ -516,6 +616,8 @@ fn edge_code_pref_score(
     is_full_input: bool,
     is_sp_active: bool,
     jp_sp_collision: bool,
+    lm_uni_count: f64,
+    has_left_ctx: bool,
     now_ts: u64,
 ) -> f64 {
     if up.code_prefs.is_empty()
@@ -532,10 +634,21 @@ fn edge_code_pref_score(
         let lower = edge.text.to_ascii_lowercase();
         up.code_pref_boost(raw_slice, &lower, now_ts, 3.2, 5.5)
     } else if is_single_zh_full {
-        // Exact whole-input single-char keystroke selection (e.g. `si` -> `嘶`) needs enough
-        // headroom to overcome large formal-corpus LM gaps for rare characters, while staying
-        // 0.0 on sub-spans so multi-char words are never hijacked.
-        up.code_pref_boost(raw_slice, &edge.text, now_ts, 5.0, 9.5)
+        let freq_t = if lm_uni_count <= 2_000.0 {
+            0.0
+        } else {
+            ((lm_uni_count.ln() - 2_000.0_f64.ln())
+                / (50_000.0_f64.ln() - 2_000.0_f64.ln()))
+            .clamp(0.0, 1.0)
+        };
+        let (hf_weight, hf_cap) = if has_left_ctx {
+            (1.6, 2.4)
+        } else {
+            (2.4, 4.2)
+        };
+        let w = 5.0 + (hf_weight - 5.0) * freq_t;
+        let cap = 9.5 + (hf_cap - 9.5) * freq_t;
+        up.code_pref_boost(raw_slice, &edge.text, now_ts, w, cap)
     } else if is_full_input && !edge.is_abbr {
         // Exact whole-input multi-char Chinese selection (e.g. `jimidou` -> `基米斗`) needs
         // enough headroom beyond 2 commits so repeated user choices can always overcome a
@@ -1039,6 +1152,11 @@ pub fn score_prefix_edge(
     };
     let user_phrase_bonus =
         effective_user_phrase_bonus(raw_user_phrase_bonus, lm_uni_count, is_subspan);
+    let jp_sp_collision = is_sp_active
+        && edge.channel == ChannelKind::Jianpin
+        && (edge.end - edge.start) == 2
+        && is_sp_pair_in_config(config, &raw_label);
+    let has_left_ctx = history.prev1_char.is_some();
     let user_score = if let Some(up) = active_user {
         let raw_usr = score_user_boost(
             up,
@@ -1056,7 +1174,9 @@ pub fn score_prefix_edge(
             &raw_label,
             is_full_input,
             is_sp_active,
-            false,
+            jp_sp_collision,
+            lm_uni_count,
+            has_left_ctx,
             now_ts,
         );
         raw_usr * edge_user_scale(edge, is_sp_active, is_full_input) + cp_usr
@@ -1129,7 +1249,7 @@ pub fn score_prefix_edge(
         config.decoder.switch_penalty,
         sp_qp_splice_penalty(config),
         is_sp_active,
-        false,
+        jp_sp_collision,
         is_letter_mapped_sym,
     );
 
@@ -1384,18 +1504,16 @@ pub fn decode_lattice_full_with_lexicon(
     let mut edge_metas: Vec<EdgeMeta> = Vec::new();
     let mut char_uni_cache: FxHashMap<u32, f64> = FxHashMap::default();
     let mut mismatch_cache: FxHashMap<u64, bool> = FxHashMap::default();
-    let full_code_best_cp = if dctx.active_ctx.is_some() {
-        dctx.active_user
-            .filter(|u| !u.code_prefs.is_empty())
-            .map(|up| {
-                let full_code = lattice.primary_slice(0, n);
-                let best = up.max_code_pref_weight(&full_code, dctx.now_ts);
-                (full_code, best)
-            })
-            .filter(|(_, best)| *best > 2.5)
-    } else {
-        None
-    };
+    let full_code_best_cp = dctx
+        .active_user
+        .filter(|u| !u.code_prefs.is_empty())
+        .map(|up| {
+            let full_code = lattice.primary_slice(0, n);
+            let best = up.max_code_pref_weight(&full_code, dctx.now_ts);
+            (full_code, best)
+        })
+        .filter(|(_, best)| *best > 2.5);
+    let has_left_ctx = history.prev1_char.is_some();
 
     for pos in 0..n {
         if buckets[pos].is_empty() {
@@ -1443,6 +1561,7 @@ pub fn decode_lattice_full_with_lexicon(
             lattice,
             &dctx,
             full_code_best_cp.as_ref().map(|(c, w)| (c.as_str(), *w)),
+            has_left_ctx,
             &mut edge_metas,
             &mut char_uni_cache,
         );
@@ -1616,6 +1735,7 @@ fn precompute_edge_metas(
     lattice: &Lattice,
     dctx: &DecodeCtx<'_>,
     full_code_best_cp: Option<(&str, f64)>,
+    has_left_ctx: bool,
     edge_metas: &mut Vec<EdgeMeta>,
     char_uni_cache: &mut FxHashMap<u32, f64>,
 ) {
@@ -1753,38 +1873,25 @@ fn precompute_edge_metas(
                 is_full_input,
                 lattice.is_sp_active,
                 jp_sp_collision,
+                lm_uni_count,
+                has_left_ctx,
                 dctx.now_ts,
             ),
             _ => 0.0,
         };
 
-        // Principled class-conditional emission cost `log P(w | <ENG>/<NUM>/<SYM>)` missing from
-        // class-based 3-gram LM: `<ENG>`/`<NUM>` aggregate the entire class probability mass into
-        // a single LM + char-LM token, so unboosted lowercase English sub-spans (`run`, `bing`,
-        // `dance`) and letter-mapped numbers (`tou->597`, `top->590`) / letter-mapped symbols
-        // (`n->，`) otherwise undercut valid Chinese pinyin syllables.
-        let class_emission_adj = if edge.channel == ChannelKind::English && !is_full_input {
-            let has_explicit_upper = edge.text.chars().any(|c| c.is_ascii_uppercase());
-            let has_external_boost =
-                ctx_direct > 0.0 || raw_pack_direct > 0.0 || has_user_entry || code_pref_direct > 0.0;
-            if edge.is_typo {
-                -6.2
-            } else if !has_explicit_upper && !has_external_boost {
-                -3.2
-            } else {
-                0.0
-            }
-        } else if is_letter_mapped_num && !is_full_input {
-            -4.5
-        } else if is_letter_mapped_sym && n >= 2 {
-            if edge.start == 0 {
-                -6.5
-            } else {
-                -2.2
-            }
-        } else {
-            0.0
-        };
+        let class_emission_adj = edge_class_emission_adj(
+            edge,
+            n,
+            is_full_input,
+            is_letter_mapped_num,
+            is_letter_mapped_sym,
+            ctx_direct,
+            raw_pack_direct,
+            has_user_entry,
+            code_pref_direct,
+            ctx_user_override_scale,
+        );
 
         if dctx.use_char_lm {
             let clm = dctx.char_lm.unwrap();
@@ -2225,6 +2332,94 @@ fn extract_unique_candidates(
             }
         }
     }
+    // Never let a fragmented multi-segment Quanpin char split (e.g. `hei`+`a` -> `黑啊`) take
+    // Rank #1 in Shuangpin mode when an exact cohesive non-typo Shuangpin dictionary word
+    // (e.g. `喝茶`, `核查`) covers the entire buffer without explicit user preference for the split.
+    if lattice.is_sp_active && unique.len() >= 2 {
+        let top_is_frag_qp = unique[0].segments.len() >= 2
+            && unique[0].segments.iter().all(|s| {
+                s.channel == ChannelKind::Quanpin && !s.is_typo && !s.is_abbr
+            })
+            && dctx
+                .active_user
+                .map(|up| {
+                    let full_code = lattice.primary_slice(0, lattice.len);
+                    up.code_pref_weight(&full_code, &unique[0].text, dctx.now_ts) <= 0.5
+                })
+                .unwrap_or(true);
+        if top_is_frag_qp {
+            if let Some(sp_idx) = unique.iter().enumerate().skip(1).find_map(|(idx, c)| {
+                let is_cohesive_sp = c.segments.len() == 1
+                    && c.segments[0].channel == ChannelKind::Shuangpin
+                    && !c.segments[0].is_typo
+                    && !c.segments[0].is_abbr
+                    && c.text.chars().count() >= 2;
+                is_cohesive_sp.then_some(idx)
+            }) {
+                let best_sp = unique.remove(sp_idx);
+                unique.insert(0, best_sp);
+            } else if consumed_terminal < terminal.len() {
+                for &(total_score, eos_lm_score, node) in &terminal[consumed_terminal..] {
+                    let path_edges = collect_path_edges(node, arena);
+                    if path_edges.len() != 1 {
+                        continue;
+                    }
+                    let (p, e) = path_edges[0];
+                    let edge = &lattice.edges_from[p][e];
+                    if p == 0
+                        && edge.end == lattice.len
+                        && edge.channel == ChannelKind::Shuangpin
+                        && !edge.is_typo
+                        && !edge.is_abbr
+                        && edge.text.chars().count() >= 2
+                        && !seen.contains_key(&edge.text)
+                    {
+                        let segments = reconstruct_segments(&path_edges, lattice, dctx, history);
+                        unique.insert(
+                            0,
+                            Candidate {
+                                text: edge.text.clone(),
+                                display_text: None,
+                                score: total_score,
+                                eos_lm_score,
+                                consumed_len: lattice.len,
+                                kind: CandidateKind::Full,
+                                segments,
+                            },
+                        );
+                        if unique.len() > top_k {
+                            unique.pop();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Never let an unboosted pure letter-mapped number (e.g. `ytyr -> 6564`, `yywu -> 6627`,
+    // `tptu -> 5057`) displace an exact non-typo cohesive Chinese dictionary word (`越远`, `云雾`,
+    // `贴图`). Literal digit keys (`0-9`), context/pack/user-backed numbers, and inputs with no
+    // exact multi-char Chinese word (e.g. `qwer -> 1234`, `wpwy -> 2026`) stay Rank #1 untouched.
+    if unique.len() >= 2
+        && unique[0].segments.len() == 1
+        && unique[0].segments[0].channel == ChannelKind::Number
+        && unique[0].segments[0].ctx_score <= 0.0
+        && unique[0].segments[0].pack_score <= 0.0
+        && unique[0].segments[0].user_score <= 0.0
+        && lattice.primary_chars.iter().all(|c| c.is_ascii_alphabetic())
+    {
+        if let Some(zh_idx) = unique.iter().enumerate().skip(1).find_map(|(idx, c)| {
+            let is_exact_zh_word = c.segments.len() == 1
+                && matches!(c.segments[0].channel, ChannelKind::Shuangpin | ChannelKind::Quanpin)
+                && !c.segments[0].is_typo
+                && !c.segments[0].is_abbr
+                && c.text.chars().count() >= 2;
+            is_exact_zh_word.then_some(idx)
+        }) {
+            let best_zh = unique.remove(zh_idx);
+            unique.insert(0, best_zh);
+        }
+    }
     // Guarantee recall & anti-flooding for exact full-span multi-character dictionary words:
     // when an input string matches exact dictionary words (`edge.start == 0 && edge.end == n`),
     // fragmented all-single-char splices (e.g. `是+土`, `是+图`, `是+吐`...) must neither push
@@ -2503,6 +2698,8 @@ fn reconstruct_segments(
                 is_full_input,
                 lattice.is_sp_active,
                 jp_sp_collision,
+                lm_uni_count,
+                history.prev1_char.is_some(),
                 dctx.now_ts,
             );
             raw_usr * edge_user_scale(edge, lattice.is_sp_active, is_full_input) + cp_usr

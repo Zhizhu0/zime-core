@@ -33,7 +33,7 @@ pub use engine::{ContextHint, DecodeResources, ZimeEngine};
 pub use input::{
     cosine_similarity, InputToken, KeyGeometry, KeyboardLayout, ResolvedToken, SpatialConfig,
 };
-pub use lexicon::{Lexicon, MmapLexicon, LEX_MAGIC_V1};
+pub use lexicon::{Lexicon, MmapLexicon, LEX_MAGIC_V1, LEX_MAGIC_V2};
 pub use lm::TrigramLM;
 pub use neural_lm::{NeuralDecodeCtx, NlmState, ZimeNeuralLM, ZimeNlmConfig, ZNLM_MAGIC_V1};
 pub use phase3::{

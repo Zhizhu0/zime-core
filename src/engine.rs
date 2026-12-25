@@ -291,20 +291,32 @@ impl ZimeEngine {
         } else {
             String::new()
         };
-        let combined_page_text = if left_tail.is_empty() {
-            Cow::Borrowed(hint.page_text.as_str())
-        } else if hint.page_text.is_empty() {
-            Cow::Owned(left_tail)
+        let mut overlay = if !hint.page_text.is_empty() || !hint.page_hotwords.is_empty() {
+            ContextIndex::build_with_emoji(
+                &hint.page_text,
+                &hint.page_hotwords,
+                &self.lexicon,
+                emoji,
+                &self.config.context,
+            )
         } else {
-            Cow::Owned(format!("{}\n{}", hint.page_text, left_tail))
+            ContextIndex::default()
         };
-        let overlay = ContextIndex::build_with_emoji(
-            combined_page_text.as_ref(),
-            &hint.page_hotwords,
-            &self.lexicon,
-            emoji,
-            &self.config.context,
-        );
+        if !left_tail.is_empty() {
+            let mut left_overlay = ContextIndex::default();
+            left_overlay.stop_chars = self.lexicon.high_freq_chars().clone();
+            left_overlay.ingest_recent_left_context(
+                &left_tail,
+                &self.lexicon,
+                emoji,
+                &self.config.context,
+            );
+            overlay = if overlay.is_empty() {
+                left_overlay
+            } else {
+                overlay.merged_with(&left_overlay)
+            };
+        }
         let merged = match base_ctx.filter(|c| !c.is_empty()) {
             Some(base) => {
                 if overlay.is_empty() {
@@ -776,14 +788,14 @@ impl ZimeEngine {
         let mut out: Vec<Candidate> = Vec::with_capacity(max_total.min(64));
         let mut seen: HashSet<String> = HashSet::new();
 
-        // For long sentences (n >= 9), avoid flooding keys 2/3/4 with low-probability
-        // tail-character variants (e.g. `...隐藏69778`, `...隐藏优试`): keep #1 always, and
-        // allow at most one secondary full sentence only when closely competitive (`gap <= 2.5`).
-        // For medium phrases (6..=8), cap at 3 full candidates and prune noisy tails (`gap > 5.5`).
+        // For long sentences (n >= 9), avoid flooding keys 2.. with low-probability
+        // tail-character variants while still keeping competitive full alternatives visible
+        // when Rank #1 is uncertain. For medium phrases (6..=8), keep up to 5 full candidates
+        // within a reasonable gap so legitimate homophonic sentences stay selectable.
         let (max_display_full, max_full_gap) = if n >= 9 {
-            (2usize, 2.5f64)
+            (4usize, 4.5f64)
         } else if n >= 6 {
-            (3usize, 5.5f64)
+            (5usize, 7.5f64)
         } else {
             (usize::MAX, f64::INFINITY)
         };

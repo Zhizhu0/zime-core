@@ -14,16 +14,32 @@ fn load_readonly_engine() -> ZimeEngine {
 
     let zlex_path = root.join("data").join("lexicon.zlex");
     let en = std::fs::read_to_string(root.join("data").join("en_words.tsv")).unwrap_or_default();
-    let lexicon = if zlex_path.exists() {
-        let bytes = std::fs::read(&zlex_path).expect("failed to read lexicon.zlex");
-        let mlex = MmapLexicon::from_bytes(ByteBuffer::from_vec(bytes), None)
-            .expect("failed to parse lexicon.zlex");
-        Lexicon::from_mmap(Arc::new(mlex), &[(&en, false)], 10)
-    } else {
-        let zh = std::fs::read_to_string(root.join("data").join("rime_ice_zh.tsv"))
-            .expect("missing rime_ice_zh.tsv");
-        Lexicon::from_dict_strs(&[(&zh, false)], &[(&en, false)], 10)
+    let cached_mlex = {
+        static MLEX: std::sync::OnceLock<Arc<MmapLexicon>> = std::sync::OnceLock::new();
+        MLEX.get_or_init(|| {
+            if zlex_path.exists() {
+                if let Ok(bytes) = std::fs::read(&zlex_path) {
+                    if let Ok(mlex) = MmapLexicon::from_bytes(ByteBuffer::from_vec(bytes), None) {
+                        return Arc::new(mlex);
+                    }
+                }
+            }
+            let zh = std::fs::read_to_string(root.join("data").join("rime_ice_zh.tsv"))
+                .expect("missing rime_ice_zh.tsv");
+            let zh_base = std::fs::read_to_string(root.join("data").join("zh_lexicon.tsv"))
+                .unwrap_or_default();
+            let tmp = Lexicon::from_dict_strs(&[(&zh, false), (&zh_base, false)], &[], 10);
+            let mut out = Vec::new();
+            MmapLexicon::write_from_lexicon(&tmp, 0, &mut out)
+                .expect("failed to serialize ZIMELX02 lexicon");
+            Arc::new(
+                MmapLexicon::from_bytes(ByteBuffer::from_vec(out), None)
+                    .expect("failed to parse freshly serialized ZIMELX02"),
+            )
+        })
+        .clone()
     };
+    let lexicon = Lexicon::from_mmap(cached_mlex, &[(&en, false)], 10);
 
     let lm_bytes = std::fs::read(root.join("data").join("zh_trigram.bin"))
         .expect("missing zh_trigram.bin");
@@ -791,5 +807,301 @@ fn test_trigram_open_prefix_eos_and_class_emission_guards() {
         sssx[0].text, "是是刷新",
         "accidental 2-char OOV `是刷` must not hijack `uiuiuxxb`, got {:?}",
         sssx.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_inferred_no_pinyin_words_never_trigger_mispronunciation_and_dual_readings_preserved() {
+    use std::sync::Arc;
+    use zime_core::bytes::ByteBuffer;
+    use zime_core::pinyin::syllable_to_id;
+    use zime_core::MmapLexicon;
+
+    // `谁管你` appears ONLY in the pinyin-less dictionary (like `zh_tencent_rime_ice.dict.yaml`).
+    // Because `谁` has `shei` > `shui`, `finalize()` infers `[shei, guan, ni]` as a non-explicit
+    // entry. Neither in-memory nor mmap-roundtripped `Lexicon` may flag `shui guan ni` as a
+    // mispronunciation or annotate `谁（shei）管你`.
+    // Meanwhile, `联系` (`lian xi`) is explicit and must still flag `lian ji` as `联系（xi）`,
+    // and `重打` with both explicit readings (`zhong da` and `chong da`) must not annotate `重（zhong）打`.
+    let base_tsv = concat!(
+        "谁\tshei\t72000\n",
+        "谁\tshui\t68000\n",
+        "管\tguan\t50000\n",
+        "你\tni\t500000\n",
+        "谁管\tshei guan\t3333\n",
+        "谁管\tshui guan\t3333\n",
+        "联\tlian\t50000\n",
+        "系\txi\t50000\n",
+        "系\tji\t20000\n",
+        "联系\tlian xi\t100000\n",
+        "重\tzhong\t1900814\n",
+        "重\tchong\t114049\n",
+        "打\tda\t300000\n",
+        "重打\tzhong da\t2625\n",
+        "重打\tchong da\t2625\n",
+        "和\the\t500000\n",
+        "和谁\the shei\t21135\n",
+    );
+    let no_pinyin_yaml = "---\nname: test_tencent\n...\n谁管你\t100\n和谁\t50000\n";
+    let mem_lex = Lexicon::from_dict_strs(&[(base_tsv, false), (no_pinyin_yaml, true)], &[], 3000);
+
+    let mut bytes = Vec::new();
+    MmapLexicon::write_from_lexicon(&mem_lex, 42, &mut bytes).expect("serialize ZIMELX02");
+    let mmap = Arc::new(
+        MmapLexicon::from_bytes(ByteBuffer::from_vec(bytes), Some(42)).expect("load ZIMELX02"),
+    );
+    let mmap_lex = Lexicon::from_mmap(mmap, &[], 3000);
+
+    let shui_guan_ni = vec![
+        syllable_to_id("shui").unwrap(),
+        syllable_to_id("guan").unwrap(),
+        syllable_to_id("ni").unwrap(),
+    ];
+    let shei_guan_ni = vec![
+        syllable_to_id("shei").unwrap(),
+        syllable_to_id("guan").unwrap(),
+        syllable_to_id("ni").unwrap(),
+    ];
+    let lian_ji = vec![
+        syllable_to_id("lian").unwrap(),
+        syllable_to_id("ji").unwrap(),
+    ];
+    let lian_xi = vec![
+        syllable_to_id("lian").unwrap(),
+        syllable_to_id("xi").unwrap(),
+    ];
+    let chong_da = vec![
+        syllable_to_id("chong").unwrap(),
+        syllable_to_id("da").unwrap(),
+    ];
+    let he_shui = vec![
+        syllable_to_id("he").unwrap(),
+        syllable_to_id("shui").unwrap(),
+    ];
+    let he_shei = vec![
+        syllable_to_id("he").unwrap(),
+        syllable_to_id("shei").unwrap(),
+    ];
+
+    for (label, lex) in [("memory", mem_lex), ("mmap", mmap_lex)] {
+        // 1. Inferred-only word `谁管你` never reports a reading mismatch
+        assert_eq!(
+            lex.zh_word_freq("谁管你"),
+            Some(100),
+            "{label}: 谁管你 must remain in word freq table"
+        );
+        assert_eq!(
+            lex.primary_trie_word_explicit_freq("谁管你", &shei_guan_ni),
+            None,
+            "{label}: inferred 谁管你 must not be marked explicit"
+        );
+        assert_eq!(
+            lex.standard_reading_mismatch("谁管你", &shui_guan_ni),
+            None,
+            "{label}: inferred 谁管你 must not flag shui guan ni"
+        );
+
+        // 2. Explicit-only reading `联系 (lian xi)` STILL flags `lian ji`
+        assert_eq!(
+            lex.standard_reading_mismatch("联系", &lian_ji),
+            Some(lian_xi.clone()),
+            "{label}: explicit 联系 must still flag lian ji"
+        );
+
+        // 3. Explicit-then-inferred word `和谁` keeps its explicit flag (never downgraded)
+        assert_eq!(
+            lex.primary_trie_word_explicit_freq("和谁", &he_shei),
+            Some(50_000),
+            "{label}: explicit reading must not be downgraded by higher-freq no-pinyin entry"
+        );
+        assert_eq!(
+            lex.standard_reading_mismatch("和谁", &he_shui),
+            Some(he_shei.clone()),
+            "{label}: explicit 和谁 (he shei) still flags he shui when he shui is absent"
+        );
+
+        // 4. Dual explicit readings `重打` (`zhong da` + `chong da`) never flag `chong da`
+        assert_eq!(
+            lex.standard_reading_mismatch("重打", &chong_da),
+            None,
+            "{label}: dual-reading 重打 must not flag chong da"
+        );
+
+        // 5. End-to-end Xiaohe Shuangpin decode checks
+        let mut cfg = EngineConfig::default();
+        cfg.decoder.annotate_mispronunciation = true;
+        let engine = ZimeEngine::new(cfg, lex, TrigramLM::new(), None);
+        let res = DecodeResources::default();
+
+        let uvgrni = engine.decode("uvgrni", 5, &res);
+        let sgn = uvgrni
+            .iter()
+            .find(|c| c.text == "谁管你")
+            .unwrap_or_else(|| panic!("{label}: 谁管你 missing for uvgrni: {uvgrni:?}"));
+        assert_eq!(
+            sgn.display_text, None,
+            "{label}: uvgrni must not display 谁（shei）管你"
+        );
+
+        let isda = engine.decode("isda", 5, &res);
+        let cd = isda
+            .iter()
+            .find(|c| c.text == "重打")
+            .unwrap_or_else(|| panic!("{label}: 重打 missing for isda: {isda:?}"));
+        assert_eq!(
+            cd.display_text, None,
+            "{label}: isda must not display 重（zhong）打"
+        );
+    }
+}
+
+#[test]
+fn test_upsert_word_upgrades_inferred_entry_to_explicit() {
+    use zime_core::lexicon::{SyllableTrie};
+    use zime_core::pinyin::syllable_to_id;
+
+    let mut trie = SyllableTrie::default();
+    let path = [
+        syllable_to_id("chong").unwrap(),
+        syllable_to_id("da").unwrap(),
+    ];
+    trie.insert_with_explicit(&path, "重打", 100, false);
+    let node = trie.child_of(trie.child_of(0, path[0]).unwrap(), path[1]).unwrap();
+    assert!(!trie.nodes[node as usize].words[0].is_explicit);
+
+    // Explicit insertion at lower frequency must upgrade `is_explicit` to `true` while keeping max freq.
+    trie.insert_with_explicit(&path, "重打", 50, true);
+    let entry = &trie.nodes[node as usize].words[0];
+    assert!(entry.is_explicit);
+    assert_eq!(entry.freq, 100);
+
+    // Later inferred insertion must NOT downgrade `is_explicit` back to `false`.
+    trie.insert_with_explicit(&path, "重打", 500, false);
+    let entry = &trie.nodes[node as usize].words[0];
+    assert!(entry.is_explicit);
+    assert_eq!(entry.freq, 500);
+}
+
+#[test]
+fn test_en_words_demotion_code_pref_cap_and_zero_commit_prune() {
+    let mut profile = UserProfile::default();
+    let ts = 1_798_000_000u64;
+
+    // 1. `en_words` must decay and be removed on repeated `demote_rejected_top1`.
+    profile.add_or_boost_en_word("asb", 1.2, ts);
+    profile.record_code_pref("asb", "ASB", 1.0, ts);
+    assert!(profile.en_words.iter().any(|w| w.word == "asb"));
+    let changed = profile.demote_rejected_top1("asb", "asb", ts);
+    assert!(changed, "demoting an en_word should flag vocab_changed");
+    assert!(
+        profile.en_words.is_empty(),
+        "rejected single-commit en_word should be removed: {:?}",
+        profile.en_words
+    );
+    assert!(!profile.code_prefs.contains_key("asb\tasb"));
+    assert!(
+        profile.unigrams.get("asb").map(|u| u.weight).unwrap_or(0.0) <= 0.6 + 1e-6,
+        "en_word unigram should be halved on rejection: {:?}",
+        profile.unigrams.get("asb")
+    );
+    // Second rejection clears the remaining zero-commit unigram residue.
+    profile.demote_rejected_top1("asb", "asb", ts);
+    assert!(!profile.unigrams.contains_key("asb"));
+
+    // 2. `record_code_pref` must cap runaway weights so preference switching converges quickly.
+    for _ in 0..40 {
+        profile.record_code_pref("ba", "吧", 1.5, ts);
+    }
+    assert!(
+        profile.code_pref_weight("ba", "吧", ts) <= 24.0 + 1e-6,
+        "code_pref weight must be capped at 24.0"
+    );
+
+    // 3. `prune_stale` must remove zero-commit residues across all buckets.
+    profile.unigrams.insert(
+        "dead_uni".to_string(),
+        zime_core::DecayedCount {
+            weight: 0.1,
+            commits: 0,
+            last_ts: ts,
+        },
+    );
+    profile.zh_words.push(zime_core::UserZhWord {
+        word: "废词".to_string(),
+        pinyin: "fei ci".to_string(),
+        count: zime_core::DecayedCount {
+            weight: 0.2,
+            commits: 0,
+            last_ts: ts,
+        },
+    });
+    profile.en_words.push(zime_core::UserEnWord {
+        word: "dead".to_string(),
+        count: zime_core::DecayedCount {
+            weight: 0.2,
+            commits: 0,
+            last_ts: ts,
+        },
+    });
+    profile.prune_stale(ts, 0.05);
+    assert!(!profile.unigrams.contains_key("dead_uni"));
+    assert!(profile.zh_words.is_empty());
+    assert!(profile.en_words.is_empty());
+}
+
+#[test]
+fn test_exact_shuangpin_beats_mapped_number_and_fragmented_quanpin() {
+    let engine = load_readonly_engine();
+    let res = DecodeResources::default();
+
+    // Exact Shuangpin multi-char words must beat unboosted letter-mapped numbers (`ytyr` -> `月圆`/`越远`, not `6564`).
+    for (keys, mapped_num) in [("ytyr", "6564"), ("yywu", "6627"), ("tptu", "5057")] {
+        let cands = engine.decode(keys, 5, &res);
+        assert_ne!(
+            cands.first().map(|c| c.text.as_str()),
+            Some(mapped_num),
+            "{keys} must not let unboosted letter-mapped number {mapped_num} beat exact Chinese word: {:?}",
+            cands.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        assert_eq!(cands[0].segments[0].channel, zime_core::ChannelKind::Shuangpin);
+    }
+
+    // Pure letter-mapped numbers with no exact Chinese word remain #1.
+    assert_eq!(engine.decode("qwer", 5, &res)[0].text, "1234");
+    assert_eq!(engine.decode("wpwy", 5, &res)[0].text, "2026");
+
+    // In Shuangpin mode, `heia` (`he`+`ia`) must prefer exact Shuangpin word (`核查`/`喝茶`)
+    // over fragmented Quanpin single-char split `hei`+`a` (`黑啊`).
+    let heia = engine.decode("heia", 5, &res);
+    assert_ne!(
+        heia.first().map(|c| c.text.as_str()),
+        Some("黑啊"),
+        "heia must not be hijacked by fragmented Quanpin split 黑啊: {:?}",
+        heia.iter().map(|c| (&c.text, c.segments.len())).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_class_emission_lets_user_preferred_jianpin_beat_unboosted_en_word() {
+    let engine = load_readonly_engine();
+    let ts = 1_798_000_000u64;
+    let mut profile = UserProfile::default();
+    profile.add_or_boost_en_word("asb", 3.0, ts.saturating_sub(14 * 86_400));
+    for _ in 0..8 {
+        profile.record_code_pref("asb", "艾斯比", 1.5, ts);
+        profile.reinforce_unigram("艾斯比", 1.0, ts);
+    }
+    let view = UserLexiconView::build(profile, engine.lexicon());
+    let res = DecodeResources {
+        user: Some(&view),
+        now_ts: ts,
+        ..Default::default()
+    };
+    let cands = engine.decode("asb", 5, &res);
+    assert_eq!(
+        cands.first().map(|c| c.text.as_str()),
+        Some("艾斯比"),
+        "repeatedly selected Jianpin 艾斯比 must beat stale unboosted en_word asb: {:?}",
+        cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
     );
 }

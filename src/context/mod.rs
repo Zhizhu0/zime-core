@@ -57,7 +57,7 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            left_window_chars: 32,
+            left_window_chars: 64,
             right_window_chars: 16,
             use_right_context: true,
             hotword_boost: 7.5,

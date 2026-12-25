@@ -5,6 +5,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 pub const LEX_MAGIC_V1: &[u8; 8] = b"ZIMELX01";
+pub const LEX_MAGIC_V2: &[u8; 8] = b"ZIMELX02";
 const LEX_HEADER_LEN: usize = 128;
 const LEX_FLAG_LARGE_CORPUS: u32 = 1 << 0;
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -15,6 +16,11 @@ pub struct WordEntry {
     pub word: String,
     pub freq: u64,
     pub log_prob: f64,
+    /// True when this entry's syllable path came from an explicit-pinyin dictionary source;
+    /// false when auto-inferred from single-char primary readings for a pinyin-less word list
+    /// (e.g. `zh_tencent_rime_ice.dict.yaml`). Non-explicit entries must never be treated as
+    /// authoritative standard pronunciations for mispronunciation checking or annotation.
+    pub is_explicit: bool,
 }
 
 /// Zero-allocation borrowed view of a lexicon entry (works identically for mmap and dynamic tries).
@@ -23,6 +29,7 @@ pub struct WordRef<'a> {
     pub word: &'a str,
     pub freq: u64,
     pub log_prob: f64,
+    pub is_explicit: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -89,6 +96,16 @@ impl SyllableTrie {
     }
 
     pub fn insert(&mut self, syl_ids: &[u16], word: &str, freq: u64) {
+        self.insert_with_explicit(syl_ids, word, freq, true);
+    }
+
+    pub fn insert_with_explicit(
+        &mut self,
+        syl_ids: &[u16],
+        word: &str,
+        freq: u64,
+        is_explicit: bool,
+    ) {
         if syl_ids.is_empty() {
             return;
         }
@@ -126,7 +143,7 @@ impl SyllableTrie {
             }
         }
 
-        upsert_word(&mut self.nodes[cur as usize].words, word, freq);
+        upsert_word_with_explicit(&mut self.nodes[cur as usize].words, word, freq, is_explicit);
     }
 
     pub fn finalize(&mut self, max_per_node: usize, max_single_char_per_node: usize) {
@@ -191,16 +208,17 @@ impl<'a> TrieView<'a> {
                     word: e.word.as_str(),
                     freq: e.freq,
                     log_prob: e.log_prob,
+                    is_explicit: e.is_explicit,
                 }
             }
         }
     }
 }
 
-/// Zero-copy memory-mapped Chinese Lexicon (`ZIMELX01`).
+/// Zero-copy memory-mapped Chinese Lexicon (`ZIMELX02`).
 /// Houses the deduplicated string pool, word-frequency hash table (also shared by `TrigramLM`
-/// as lexicon prior without copying!), CSR `SyllableTrie`, CSR `JianpinMap`, and reverse
-/// `char -> syllables` table with ~0 bytes of heap memory.
+/// as lexicon prior without copying!), CSR `SyllableTrie` (with packed explicit-reading bitset),
+/// CSR `JianpinMap`, and reverse `char -> syllables` table with ~0 bytes of heap memory.
 #[derive(Debug)]
 pub struct MmapLexicon {
     mmap: ByteBuffer,
@@ -211,6 +229,7 @@ pub struct MmapLexicon {
     trie_node_count: usize,
     trie_edge_count: usize,
     trie_word_count: usize,
+    trie_explicit_words: usize,
     root_children_len: usize,
     jp_key_count: usize,
     jp_hash_cap: usize,
@@ -235,6 +254,7 @@ pub struct MmapLexicon {
     trie_word_ids_off: usize,
     trie_word_freqs_off: usize,
     trie_word_logps_off: usize,
+    trie_explicit_bits_off: usize,
     jp_key_offsets_off: usize,
     jp_hash_off: usize,
     jp_word_off_off: usize,
@@ -246,20 +266,20 @@ pub struct MmapLexicon {
 }
 
 impl MmapLexicon {
-    /// Load a `ZIMELX01` zero-copy lexicon purely from a read-only `ByteBuffer`.
+    /// Load a `ZIMELX02` zero-copy lexicon purely from a read-only `ByteBuffer`.
     pub fn from_bytes(mmap: ByteBuffer, expected_fingerprint: Option<u64>) -> Result<Self, String> {
         let bytes = mmap.as_bytes();
         if bytes.len() < LEX_HEADER_LEN {
-            return Err("ZIMELX01 数据过短".to_string());
+            return Err("ZIMELX02 数据过短".to_string());
         }
-        if &bytes[0..8] != LEX_MAGIC_V1 {
-            return Err("ZIMELX01 文件头不匹配".to_string());
+        if &bytes[0..8] != LEX_MAGIC_V2 {
+            return Err("ZIMELX02 文件头不匹配".to_string());
         }
 
         let source_fingerprint = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         if let Some(exp) = expected_fingerprint {
             if source_fingerprint != exp {
-                return Err("ZIMELX01 源词库指纹已变更".to_string());
+                return Err("ZIMELX02 源词库指纹已变更".to_string());
             }
         }
         let jianpin_min_freq = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
@@ -280,7 +300,7 @@ impl MmapLexicon {
         let jp_blob_len = u64::from_le_bytes(bytes[88..96].try_into().unwrap()) as usize;
 
         if !zh_hash_cap.is_power_of_two() || !jp_hash_cap.is_power_of_two() {
-            return Err("ZIMELX01 哈希表容量必须是 2 的幂".to_string());
+            return Err("ZIMELX02 哈希表容量必须是 2 的幂".to_string());
         }
 
         let is_large_corpus_freq = (flags & LEX_FLAG_LARGE_CORPUS) != 0;
@@ -312,6 +332,9 @@ impl MmapLexicon {
         off += trie_word_count * 4;
         let trie_word_logps_off = off;
         off += trie_word_count * 4;
+        let trie_explicit_words = trie_word_count.div_ceil(32);
+        let trie_explicit_bits_off = off;
+        off += trie_explicit_words * 4;
         let jp_key_offsets_off = off;
         off += (jp_key_count + 1) * 4;
         let jp_hash_off = off;
@@ -331,7 +354,7 @@ impl MmapLexicon {
 
         if off > bytes.len() {
             return Err(format!(
-                "ZIMELX01 文件截断: expected={} actual={}",
+                "ZIMELX02 文件截断: expected={} actual={}",
                 off,
                 bytes.len()
             ));
@@ -348,6 +371,7 @@ impl MmapLexicon {
         let _ = mmap.u32_slice(trie_word_ids_off, trie_word_count)?;
         let _ = mmap.u32_slice(trie_word_freqs_off, trie_word_count)?;
         let _ = mmap.f32_slice(trie_word_logps_off, trie_word_count)?;
+        let _ = mmap.u32_slice(trie_explicit_bits_off, trie_explicit_words)?;
         let _ = mmap.u32_slice(jp_key_offsets_off, jp_key_count + 1)?;
         let _ = mmap.u32_slice(jp_hash_off, jp_hash_cap)?;
         let _ = mmap.u32_slice(jp_word_off_off, jp_key_count + 1)?;
@@ -366,6 +390,7 @@ impl MmapLexicon {
             trie_node_count,
             trie_edge_count,
             trie_word_count,
+            trie_explicit_words,
             root_children_len,
             jp_key_count,
             jp_hash_cap,
@@ -389,6 +414,7 @@ impl MmapLexicon {
             trie_word_ids_off,
             trie_word_freqs_off,
             trie_word_logps_off,
+            trie_explicit_bits_off,
             jp_key_offsets_off,
             jp_hash_off,
             jp_word_off_off,
@@ -400,7 +426,7 @@ impl MmapLexicon {
         })
     }
 
-    /// Serialize an in-memory finalized `Lexicon` into the compact zero-copy `ZIMELX01` binary
+    /// Serialize an in-memory finalized `Lexicon` into the compact zero-copy `ZIMELX02` binary
     /// format, streaming into any `Write` sink (with zero filesystem I/O inside `zime-core`).
     pub fn write_from_lexicon<W: Write>(
         lex: &Lexicon,
@@ -487,6 +513,7 @@ impl MmapLexicon {
         let mut trie_word_ids: Vec<u32> = Vec::new();
         let mut trie_word_freqs: Vec<u32> = Vec::new();
         let mut trie_word_logps: Vec<f32> = Vec::new();
+        let mut trie_explicit_bits: Vec<u32> = Vec::new();
 
         for node in &lex.syllable_trie.nodes {
             node_child_off.push(child_syls.len() as u32);
@@ -496,10 +523,17 @@ impl MmapLexicon {
             }
             node_word_off.push(trie_word_ids.len() as u32);
             for e in &node.words {
+                let pos = trie_word_ids.len();
                 let wid = word_to_id[e.word.as_str()];
                 trie_word_ids.push(wid);
                 trie_word_freqs.push(e.freq.min(u32::MAX as u64) as u32);
                 trie_word_logps.push(e.log_prob as f32);
+                if pos % 32 == 0 {
+                    trie_explicit_bits.push(0);
+                }
+                if e.is_explicit {
+                    trie_explicit_bits[pos / 32] |= 1u32 << (pos % 32);
+                }
             }
         }
         node_child_off.push(child_syls.len() as u32);
@@ -551,7 +585,7 @@ impl MmapLexicon {
 
         // 5. Write cleanly with 4-byte aligned sections
         let flags: u32 = if is_large { LEX_FLAG_LARGE_CORPUS } else { 0 };
-        w.write_all(LEX_MAGIC_V1).map_err(|e| e.to_string())?;
+        w.write_all(LEX_MAGIC_V2).map_err(|e| e.to_string())?;
         w.write_all(&fingerprint.to_le_bytes()).map_err(|e| e.to_string())?;
         w.write_all(&lex.jianpin_min_freq.to_le_bytes()).map_err(|e| e.to_string())?;
         w.write_all(&prior_denom.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -594,6 +628,7 @@ impl MmapLexicon {
         write_u32_slice(w, &trie_word_ids)?;
         write_u32_slice(w, &trie_word_freqs)?;
         write_f32_slice(w, &trie_word_logps)?;
+        write_u32_slice(w, &trie_explicit_bits)?;
         write_u32_slice(w, &jp_key_offsets)?;
         write_u32_slice(w, &jp_hash_table)?;
         write_u32_slice(w, &jp_word_off)?;
@@ -789,10 +824,16 @@ impl MmapLexicon {
             .mmap
             .f32_slice(self.trie_word_logps_off, self.trie_word_count)
             .unwrap();
+        let exp_bits = self
+            .mmap
+            .u32_slice(self.trie_explicit_bits_off, self.trie_explicit_words)
+            .unwrap();
+        let is_explicit = (exp_bits[pos / 32] & (1u32 << (pos % 32))) != 0;
         WordRef {
             word: self.word_str(wids[pos]),
             freq: freqs[pos] as u64,
             log_prob: logps[pos] as f64,
+            is_explicit,
         }
     }
 
@@ -863,6 +904,7 @@ impl MmapLexicon {
                 word: self.word_str(wid),
                 freq: freqs[wid as usize] as u64,
                 log_prob: logps[pos] as f64,
+                is_explicit: true,
             });
         }
     }
@@ -900,7 +942,7 @@ impl MmapLexicon {
 
 #[derive(Debug)]
 pub struct Lexicon {
-    /// Zero-copy static mmap lexicon (when loaded via `ZIMELX01` cache; ~0 heap memory)
+    /// Zero-copy static mmap lexicon (when loaded via `ZIMELX02` cache; ~0 heap memory)
     pub static_mmap: Option<Arc<MmapLexicon>>,
     /// Base in-memory SyllableTrie (used when not in mmap mode)
     pub syllable_trie: SyllableTrie,
@@ -1116,10 +1158,33 @@ impl Lexicon {
         None
     }
 
-    /// If `word` (2+ chars, `chars.len() == syl_ids.len()`) is a known multi-character word in the
-    /// base primary lexicon whose standard reading(s) do NOT include `syl_ids`, return the
-    /// highest-frequency standard syllable path. Returns `None` when `syl_ids` is a valid standard
-    /// reading or when `word` is not in the base primary lexicon.
+    /// Look up whether `word` exists in the base primary trie at exact `syl_ids` with an
+    /// explicit-pinyin dictionary reading (ignoring auto-inferred no-pinyin word entries),
+    /// returning its frequency.
+    pub fn primary_trie_word_explicit_freq(&self, word: &str, syl_ids: &[u16]) -> Option<u64> {
+        if syl_ids.is_empty() {
+            return None;
+        }
+        let primary = self.primary_trie();
+        let mut node_idx = 0u32;
+        for &sid in syl_ids {
+            node_idx = primary.child_of(node_idx, sid)?;
+        }
+        let cnt = primary.word_count(node_idx);
+        for i in 0..cnt {
+            let w = primary.word_at(node_idx, i);
+            if w.word == word && w.is_explicit {
+                return Some(w.freq);
+            }
+        }
+        None
+    }
+
+    /// If `word` (2+ chars, `chars.len() == syl_ids.len()`) has authoritative explicit-pinyin
+    /// reading(s) in the base primary lexicon that do NOT include `syl_ids`, return the
+    /// highest-frequency explicit standard syllable path. Returns `None` when `syl_ids` is a valid
+    /// explicit reading or when `word` has no explicit-pinyin entry (e.g. only inferred from a
+    /// pinyin-less list like `zh_tencent_rime_ice.dict.yaml`).
     pub fn standard_reading_mismatch(&self, word: &str, syl_ids: &[u16]) -> Option<Vec<u16>> {
         if syl_ids.len() < 2 {
             return None;
@@ -1127,7 +1192,7 @@ impl Lexicon {
         if self.zh_word_freq(word).is_none() {
             return None;
         }
-        if self.primary_trie_word_freq(word, syl_ids).is_some() {
+        if self.primary_trie_word_explicit_freq(word, syl_ids).is_some() {
             return None;
         }
         let char_count = word.chars().count();
@@ -1137,7 +1202,7 @@ impl Lexicon {
         let mut best_std: Option<(u64, Vec<u16>)> = None;
         for path in self.phrase_to_syllable_paths(word, 12) {
             if path.len() == char_count && path != syl_ids {
-                if let Some(freq) = self.primary_trie_word_freq(word, &path) {
+                if let Some(freq) = self.primary_trie_word_explicit_freq(word, &path) {
                     if best_std.as_ref().map(|b| freq > b.0).unwrap_or(true) {
                         best_std = Some((freq, path));
                     }
@@ -1192,6 +1257,7 @@ impl Lexicon {
                         word: entry.word.as_str(),
                         freq: entry.freq,
                         log_prob: entry.log_prob,
+                        is_explicit: entry.is_explicit,
                     });
                 }
             }
@@ -1361,6 +1427,7 @@ impl Lexicon {
             word: word.to_string(),
             freq,
             log_prob: 0.0,
+            is_explicit: true,
         });
         if freq > existing.freq {
             existing.freq = freq;
@@ -1468,7 +1535,8 @@ impl Lexicon {
                 if freq > *entry_freq {
                     *entry_freq = freq;
                 }
-                self.syllable_trie.insert(&syl_ids, &word, freq);
+                self.syllable_trie
+                    .insert_with_explicit(&syl_ids, &word, freq, false);
                 if (2..=8).contains(&syl_ids.len())
                     && freq >= self.jianpin_min_freq
                     && jp_buf.len() == syl_ids.len()
@@ -1573,15 +1641,26 @@ fn write_f32_slice<W: Write>(w: &mut W, slice: &[f32]) -> Result<(), String> {
 }
 
 pub(crate) fn upsert_word(list: &mut Vec<WordEntry>, word: &str, freq: u64) {
+    upsert_word_with_explicit(list, word, freq, true);
+}
+
+pub(crate) fn upsert_word_with_explicit(
+    list: &mut Vec<WordEntry>,
+    word: &str,
+    freq: u64,
+    is_explicit: bool,
+) {
     if let Some(existing) = list.iter_mut().find(|e| e.word == word) {
         if freq > existing.freq {
             existing.freq = freq;
         }
+        existing.is_explicit |= is_explicit;
     } else {
         list.push(WordEntry {
             word: word.to_string(),
             freq,
             log_prob: 0.0,
+            is_explicit,
         });
     }
 }

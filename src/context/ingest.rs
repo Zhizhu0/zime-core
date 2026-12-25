@@ -623,6 +623,39 @@ impl ContextIndex {
         self.apply_doc_counts(counts, lexicon, cfg);
     }
 
+    /// Ingest the user's recently typed `left_context` tail as a recency-weighted cache overlay:
+    /// runs normal document extraction and adds a modest cache boost to multi-char words/terms
+    /// the user literally just typed (e.g. `七喜`, `副支`, `驻场`, `控件`, `荷叶鸡`), without
+    /// boosting ubiquitous single chars or distant page labels.
+    pub fn ingest_recent_left_context(
+        &mut self,
+        text: &str,
+        lexicon: &Lexicon,
+        emoji: Option<&EmojiMapper>,
+        cfg: &ContextConfig,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.ingest_document_with_emoji(text, lexicon, emoji, cfg);
+        let cap = cfg.max_boost_per_edge;
+        let cache_bonus = 2.4;
+        for (word, boost) in &mut self.zh_boost {
+            let char_len = word.chars().filter(|c| !is_context_space(*c)).count();
+            if char_len >= 2 {
+                let eff_cap = (cap + 3.2 * (char_len.saturating_sub(2)) as f64).min(cap + 10.0);
+                *boost = (*boost + cache_bonus).min(eff_cap);
+            }
+        }
+        for variants in self.en_boost.values_mut() {
+            for (surf, boost) in variants.iter_mut() {
+                if surf.len() >= 3 {
+                    *boost = (*boost + cache_bonus * 0.6).min(cap);
+                }
+            }
+        }
+    }
+
     /// Extract adjacent CJK/ASCII + Emoji phrases from page text (e.g. `斗⬆️`, `big🥚`, `牛🍺`,
     /// `❤️中国`) using reverse lookup from `EmojiMapper`, indexing them into `mixed_phrases`
     /// so they only appear when actually present in context (never polluting normal typing).
