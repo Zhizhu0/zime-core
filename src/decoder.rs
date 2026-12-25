@@ -487,7 +487,7 @@ fn single_char_ctx_boost(
         return 0.0;
     }
     let idf = ((20_000.0 / lm_uni_count.max(10.0)).ln() / (20_000.0_f64 / 10.0).ln()).clamp(0.0, 1.0);
-    (6.4 * idf).min(max_boost * 0.60)
+    (9.2 * idf.sqrt()).min(max_boost * 0.78)
 }
 
 /// Dampen page context and dictionary-pack boosts on hard typo edges so hotwords / domain

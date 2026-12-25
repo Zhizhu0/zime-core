@@ -32,6 +32,13 @@ enum DocTok {
     },
 }
 
+/// Near-flat presence multiplier for repeated page terms so frequent UI labels/noise never
+/// snowball into runaway boosts over normal 3-gram context (`1x -> 1.00`, `10x -> 1.18`, cap `1.25`).
+#[inline]
+fn doc_tf_mult(cnt: u32) -> f64 {
+    (1.0 + 0.08 * (cnt.max(1) as f64).ln()).min(1.25)
+}
+
 #[derive(Default)]
 struct DocCounts {
     zh_counts: HashMap<String, u32>,
@@ -510,38 +517,36 @@ impl ContextIndex {
                         let rlen = compact_cjk.chars().count();
                         let simp_str = t2s::to_simplified(&compact_cjk);
 
-                        let is_oov = !lexicon.contains_zh_word(&simp_str);
-                        let has_space = run_str.chars().any(is_context_space);
-                        let per_char_bonus = if is_oov || has_space { 3.2 } else { 1.5 };
-                        let len_bonus = per_char_bonus * (rlen.saturating_sub(1)) as f64;
-                        let cap_max =
-                            cfg.max_boost_per_edge + if is_oov || has_space { 14.0 } else { 6.0 };
-                        let boost = (cfg.hotword_boost + len_bonus).min(cap_max);
-                        self.zh_boost
-                            .entry(run_str.clone())
-                            .and_modify(|v| *v = v.max(boost))
-                            .or_insert(boost);
+                        if rlen >= 2 {
+                            let is_oov = !lexicon.contains_zh_word(&simp_str);
+                            let has_space = run_str.chars().any(is_context_space);
+                            let per_char_bonus = if is_oov || has_space { 3.2 } else { 1.5 };
+                            let len_bonus = per_char_bonus * (rlen.saturating_sub(1)) as f64;
+                            let cap_max = cfg.max_boost_per_edge
+                                + if is_oov || has_space { 14.0 } else { 6.0 };
+                            let boost = (cfg.hotword_boost + len_bonus).min(cap_max);
+                            self.zh_boost
+                                .entry(run_str.clone())
+                                .and_modify(|v| *v = v.max(boost))
+                                .or_insert(boost);
 
-                        if (2..=12).contains(&rlen) {
-                            self.index_dynamic_zh_phrase(&run_str, lexicon, true);
-                            if is_oov && !has_space && (3..=6).contains(&rlen) {
-                                self.index_oov_subwords(&run_str, boost, lexicon, cfg, true);
+                            if rlen <= 12 {
+                                self.index_dynamic_zh_phrase(&run_str, lexicon, true);
+                                if is_oov && !has_space && (3..=6).contains(&rlen) {
+                                    self.index_oov_subwords(&run_str, boost, lexicon, cfg, true);
+                                }
                             }
                         }
 
+                        // Protect non-stopword single chars once in `protected_chars` only;
+                        // scoring is handled strictly by IDF-weighted `single_char_ctx_boost`
+                        // in `decoder.rs` (avoiding double-counting with `zh_boost` and preventing
+                        // isolated high-frequency chars in mixed UI labels like `安1`/`a安` from
+                        // receiving full `hotword_boost`).
                         let simp_chars: Vec<char> = simp_str.chars().collect();
                         for &c in &simp_chars {
                             if !lexicon.is_high_freq_stop_char(c) {
                                 self.protected_chars.insert(c);
-                                // Mild single-char boost for uncommon chars appearing in page
-                                // hotwords (e.g. `钰` in `钰子一`) so typing `yu` brings it to Page 1.
-                                let mut buf = [0u8; 4];
-                                let cs = c.encode_utf8(&mut buf);
-                                let char_boost = (cfg.hotword_boost * 0.50).min(3.8);
-                                self.zh_boost
-                                    .entry(cs.to_string())
-                                    .and_modify(|v| *v = v.max(char_boost))
-                                    .or_insert(char_boost);
                             }
                         }
                         for w in simp_chars.windows(2) {
@@ -719,7 +724,7 @@ impl ContextIndex {
             }
         }
         for (surface, cnt) in counts {
-            let tf_mult = (1.0 + 0.55 * (cnt as f64).ln()).min(2.2);
+            let tf_mult = doc_tf_mult(cnt);
             let boost = (cfg.doc_word_boost * tf_mult + 3.5).min(cfg.max_boost_per_edge + 4.0);
             self.add_mixed_phrase_with_emoji(&surface, boost, lexicon, Some(emoji));
         }
@@ -786,14 +791,14 @@ impl ContextIndex {
 
         for (tok, cnt) in comp_counts {
             let conn_cnt = tok.chars().filter(|c| is_code_connector(*c)).count();
-            let tf_mult = (1.0 + 0.25 * (cnt as f64).ln()).min(1.6);
+            let tf_mult = doc_tf_mult(cnt);
             let bonus = 4.5 * (conn_cnt.min(3)) as f64;
             let boost =
                 (cfg.doc_en_boost * tf_mult + bonus).min(cfg.max_boost_per_edge + bonus);
             self.add_literal_compound_token(&tok, boost, lexicon);
         }
         for (surf, cnt) in num_cjk_counts {
-            let tf_mult = (1.0 + 0.25 * (cnt as f64).ln()).min(1.8);
+            let tf_mult = doc_tf_mult(cnt);
             let boost = (cfg.doc_word_boost * tf_mult + 4.5).min(cfg.max_boost_per_edge + 6.0);
             self.add_mixed_phrase(&surf, boost, lexicon);
         }
@@ -810,7 +815,7 @@ impl ContextIndex {
         }
         for (word, cnt) in zh_vec {
             let char_len = word.chars().count();
-            let tf_mult = (1.0 + 0.35 * (cnt as f64).ln()).min(2.6);
+            let tf_mult = doc_tf_mult(cnt);
             let len_mult = if char_len >= 3 { 1.15 } else { 1.0 };
             let boost = (cfg.doc_word_boost * tf_mult * len_mult).min(cfg.max_boost_per_edge);
             self.zh_boost
@@ -843,7 +848,7 @@ impl ContextIndex {
                 if lower.len() > self.max_en_len {
                     self.max_en_len = lower.len();
                 }
-                let tf_mult = (1.0 + 0.25 * (cnt as f64).ln()).min(1.6);
+                let tf_mult = doc_tf_mult(cnt);
                 let boost = (cfg.doc_en_boost * tf_mult * len_scale).min(cfg.max_boost_per_edge);
                 upsert_surface_variant(&mut self.en_boost, lower.clone(), surface, boost, 4);
             }
@@ -856,7 +861,7 @@ impl ContextIndex {
             num_vec.truncate(cap / 2);
         }
         for (num, cnt) in num_vec {
-            let tf_mult = (1.0 + 0.25 * (cnt as f64).ln()).min(1.5);
+            let tf_mult = doc_tf_mult(cnt);
             let num_len_scale = if num.len() <= 2 { 0.25 } else { 1.0 };
             let boost = (cfg.doc_num_boost * tf_mult * num_len_scale).min(cfg.max_boost_per_edge);
             self.num_boost
@@ -872,7 +877,7 @@ impl ContextIndex {
             bi_vec.truncate(cap);
         }
         for (pair, cnt) in bi_vec {
-            let tf_mult = (1.0 + 0.30 * (cnt as f64).ln()).min(1.6);
+            let tf_mult = doc_tf_mult(cnt);
             let boost = (cfg.doc_bigram_boost * tf_mult).min(cfg.max_boost_per_edge * 0.5);
             self.doc_char_bigrams
                 .entry(pair)
@@ -903,7 +908,7 @@ impl ContextIndex {
         }
         for (phrase, cnt) in oov_candidates {
             let char_len = phrase.chars().count();
-            let tf_mult = (1.0 + 0.35 * (cnt as f64).ln()).min(2.2);
+            let tf_mult = doc_tf_mult(cnt);
             let len_bonus = 1.2 * (char_len.saturating_sub(2)) as f64;
             let boost =
                 (cfg.doc_word_boost * tf_mult + len_bonus).min(cfg.max_boost_per_edge + 3.0);
@@ -938,7 +943,7 @@ impl ContextIndex {
             }
             for (phrase, cnt) in spaced_vec {
                 let char_len = phrase.chars().filter(|c| !is_context_space(*c)).count();
-                let tf_mult = (1.0 + 0.35 * (cnt as f64).ln()).min(2.2);
+                let tf_mult = doc_tf_mult(cnt);
                 let len_bonus = 2.5 * char_len.saturating_sub(1) as f64;
                 let boost =
                     (cfg.doc_word_boost * tf_mult + len_bonus).min(cfg.max_boost_per_edge + 8.0);
@@ -967,7 +972,7 @@ impl ContextIndex {
                 }
                 let space_cnt = surface.chars().filter(|c| is_context_space(*c)).count();
                 let phrase_bonus = 5.0 * (space_cnt.min(3)) as f64;
-                let tf_mult = (1.0 + 0.25 * (cnt as f64).ln()).min(1.8);
+                let tf_mult = doc_tf_mult(cnt);
                 let boost = (cfg.doc_en_boost * tf_mult + phrase_bonus)
                     .min(cfg.max_boost_per_edge + phrase_bonus);
                 upsert_surface_variant(&mut self.en_boost, compact, surface, boost, 4);
@@ -984,7 +989,7 @@ impl ContextIndex {
             for (surface, cnt) in mix_vec {
                 let space_cnt = surface.chars().filter(|c| is_context_space(*c)).count();
                 let phrase_bonus = 5.0 * (space_cnt.min(3)) as f64;
-                let tf_mult = (1.0 + 0.30 * (cnt as f64).ln()).min(2.0);
+                let tf_mult = doc_tf_mult(cnt);
                 let boost = (cfg.doc_en_boost * tf_mult + phrase_bonus)
                     .min(cfg.max_boost_per_edge + phrase_bonus);
                 self.add_mixed_phrase(&surface, boost, lexicon);

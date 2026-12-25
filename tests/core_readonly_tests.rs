@@ -1105,3 +1105,53 @@ fn test_class_emission_lets_user_preferred_jianpin_beat_unboosted_en_word() {
         cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_hotword_single_char_no_hijack_no_double_count_and_flat_tf() {
+    let engine = load_readonly_engine();
+    let cfg = ContextConfig::default();
+
+    // 1. Mixed UI labels containing an isolated high-frequency char (`安1`, `1安`, `a安`, `安 v2`)
+    //    must NOT inject single-char `安` into `zh_boost` or let it hijack standalone `a`!
+    let hotwords: Vec<String> = ["安1", "1安", "a安", "安 v2"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let ctx = ContextIndex::build("", &hotwords, engine.lexicon(), &cfg);
+    assert!(
+        !ctx.zh_boost.contains_key("安"),
+        "isolated single-char hotword `安` must not enter zh_boost: {:?}",
+        ctx.zh_boost
+    );
+    let res = DecodeResources {
+        context: Some(&ctx),
+        ..Default::default()
+    };
+    let a_cands = engine.decode("a", 5, &res);
+    assert_eq!(
+        a_cands.first().map(|c| c.text.as_str()),
+        Some("啊"),
+        "mixed UI label containing `安` must not hijack `a` away from `啊`: {:?}",
+        a_cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+    );
+
+    // 2. Non-stop single chars inside hotwords (`钰子一`) must only live in `protected_chars`
+    //    (single IDF boost via `single_char_ctx_boost`), never double-counted inside `zh_boost`.
+    let ctx_rare = ContextIndex::build("", &["钰子一".to_string()], engine.lexicon(), &cfg);
+    assert!(ctx_rare.protected_chars.contains(&'钰'));
+    assert!(!ctx_rare.zh_boost.contains_key("钰"));
+    let res_rare = DecodeResources {
+        context: Some(&ctx_rare),
+        ..Default::default()
+    };
+    let yu_cands = engine.decode("yu", 6, &res_rare);
+    assert!(yu_cands.iter().take(5).any(|c| c.text == "钰"));
+
+    // 3. Repeated page words must use near-flat presence boosting (<= 1.25x single occurrence).
+    let ctx_once = ContextIndex::build("系统", &[], engine.lexicon(), &cfg);
+    let repeated = "系统 ".repeat(50);
+    let ctx_many = ContextIndex::build(&repeated, &[], engine.lexicon(), &cfg);
+    let b1 = ctx_once.zh_boost.get("系统").copied().unwrap_or(0.0);
+    let b50 = ctx_many.zh_boost.get("系统").copied().unwrap_or(0.0);
+    assert!(b1 > 0.0 && b50 <= b1 * 1.25 + 1e-6, "b1={b1}, b50={b50}");
+}
